@@ -13,7 +13,7 @@ use owly_airdrop::proto::ble::Advert;
 use owly_airdrop::proto::mdns::{BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP};
 use owly_airdrop::proto::sender::{Config, Receiver};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::bluez::{BluezAdvertiser, Registration};
@@ -31,6 +31,10 @@ const DISCOVER_LIMIT: Duration = Duration::from_secs(4);
 const LINGER: Duration = Duration::from_secs(20);
 /// A device that hasn't answered for this long is gone.
 const FORGET: Duration = Duration::from_secs(25);
+/// For BlueZ to start or stop advertising.
+const ADVERT_LIMIT: Duration = Duration::from_secs(3);
+/// Between two tries to advertise, when Bluetooth doesn't work.
+const ADVERT_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Activity {
@@ -85,6 +89,13 @@ impl Nearby {
         self.devices.lock().unwrap().retain(|d| d.seen.elapsed() < FORGET);
     }
 
+    /// Nobody was asked for a while, so nobody can have failed to answer.
+    fn nobody_left(&self) {
+        for device in self.devices.lock().unwrap().iter_mut() {
+            device.seen = Instant::now();
+        }
+    }
+
     /// Tells the GUI, if anything it shows has changed.
     fn publish(&self, hidden: usize) {
         let list: Vec<Value> = self
@@ -124,7 +135,8 @@ fn kind(model: &str, alias: &str) -> &'static str {
     } else if model.contains("Linux") {
         "headless"
     } else {
-        "mobile"
+        // Macs don't say what they are, and may be called anything.
+        "unknown"
     }
 }
 
@@ -141,72 +153,92 @@ struct Tried {
     listed: bool,
 }
 
-/// Turns the BLE advert that wakes Apple receivers on or off.
-async fn set_advert(advert: &mut Option<Registration>, on: bool, warned: &mut bool) {
-    if on == advert.is_some() {
-        return;
-    }
-    if !on {
-        *advert = None;
-        return;
-    }
-    let started = async {
-        let mut tag = [0; 3];
-        getrandom::fill(&mut tag).map_err(|e| std::io::Error::other(e.to_string()))?;
-        BluezAdvertiser::new().await?.advertise(Advert::anonymous(tag)).await
-    };
-    match tokio::time::timeout(Duration::from_secs(3), started).await {
-        Ok(Ok(registration)) => *advert = Some(registration),
-        // Receivers that are already listening are still found without it.
-        failed => {
-            if !*warned {
-                *warned = true;
-                let why = match failed {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => "BlueZ didn't answer".into(),
-                };
-                log(format!("no Bluetooth wake-up, iPhones may stay asleep: {why}"));
+/// The BLE advert that wakes Apple receivers.
+#[derive(Default)]
+struct Wake {
+    advert: Option<Registration>,
+    failed: Option<Instant>,
+    warned: bool,
+}
+
+impl Wake {
+    async fn set(&mut self, on: bool) {
+        if !on {
+            self.failed = None;
+            if let Some(advert) = self.advert.take() {
+                // Before the next one starts, but not forever if BlueZ hangs.
+                let _ = tokio::time::timeout(ADVERT_LIMIT, advert.withdraw()).await;
+            }
+            return;
+        }
+        if self.advert.is_some() || self.failed.is_some_and(|t| t.elapsed() < ADVERT_RETRY) {
+            return;
+        }
+        let started = async {
+            let mut tag = [0; 3];
+            getrandom::fill(&mut tag).map_err(|e| std::io::Error::other(e.to_string()))?;
+            BluezAdvertiser::new().await?.advertise(Advert::anonymous(tag)).await
+        };
+        match tokio::time::timeout(ADVERT_LIMIT, started).await {
+            Ok(Ok(registration)) => (self.advert, self.failed) = (Some(registration), None),
+            // Receivers that are already listening are still found without it.
+            failed => {
+                self.failed = Some(Instant::now());
+                if !std::mem::replace(&mut self.warned, true) {
+                    let why = match failed {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "BlueZ didn't answer".into(),
+                    };
+                    log(format!("no Bluetooth wake-up, iPhones may stay asleep: {why}"));
+                }
             }
         }
     }
 }
 
+/// Searches whenever it's wanted, until `stop` is dropped. Then it takes the
+/// advert back, and turns Bluetooth off again if it was off before.
 pub async fn run(
     nearby: Arc<Nearby>,
     name: String,
     mut link: watch::Receiver<Option<Link>>,
     mut activity: watch::Receiver<Activity>,
     mut refresh: tokio::sync::mpsc::Receiver<()>,
+    mut stop: oneshot::Receiver<()>,
 ) {
-    let mut advert: Option<Registration> = None;
-    let mut warned = false;
+    let mut wake = Wake::default();
     let mut idle_since: Option<Instant> = None;
     let mut scanning = false;
-    loop {
+    'links: loop {
         // One link: everything learnt on it is forgotten with it.
         let Some(up) = link.borrow_and_update().clone() else {
-            set_advert(&mut advert, false, &mut warned).await;
+            wake.set(false).await;
             nearby.clear();
             nearby.publish(0);
             if std::mem::take(&mut scanning) {
                 emit(json!({"ev": "scan", "active": false}));
             }
-            if link.changed().await.is_err() {
-                return;
+            tokio::select! {
+                r = link.changed() => if r.is_err() { break },
+                _ = &mut stop => break,
             }
             continue;
         };
         let Ok(sender) = Sender::new(Config::new(name.clone(), own_id(&up))).map(Arc::new) else {
             log("could not set up TLS for sending");
-            return;
+            break;
         };
         let mut tried: HashMap<SocketAddrV6, Tried> = HashMap::new();
         let mut asking: HashSet<SocketAddrV6> = HashSet::new();
         let mut asks: JoinSet<(SocketAddrV6, u32, Answer)> = JoinSet::new();
         let mut announced: HashMap<String, (SocketAddrV6, u32)> = HashMap::new();
         let mut browse: Option<Browse> = None;
+        let mut uploading = false;
         loop {
             let now = *activity.borrow_and_update();
+            if std::mem::replace(&mut uploading, now.uploading) && !now.uploading {
+                nearby.nobody_left();
+            }
             let wanted = now.browse || now.sending;
             if wanted {
                 idle_since = None;
@@ -214,7 +246,7 @@ pub async fn run(
                 idle_since.get_or_insert_with(Instant::now);
             }
             let on = idle_since.is_none_or(|t| t.elapsed() < LINGER);
-            set_advert(&mut advert, on, &mut warned).await;
+            wake.set(on).await;
             if on != scanning {
                 scanning = on;
                 emit(json!({"ev": "scan", "active": on}));
@@ -225,9 +257,10 @@ pub async fn run(
                 nearby.publish(0);
                 // Asleep until something wants receivers again.
                 tokio::select! {
-                    r = activity.changed() => if r.is_err() { return },
-                    r = link.changed() => { if r.is_err() { return } break }
-                    r = refresh.recv() => if r.is_none() { return },
+                    r = activity.changed() => if r.is_err() { break 'links },
+                    r = link.changed() => { if r.is_err() { break 'links } break }
+                    r = refresh.recv() => if r.is_none() { break 'links },
+                    _ = &mut stop => break 'links,
                 }
                 continue;
             }
@@ -299,16 +332,18 @@ pub async fn run(
                         nearby.upsert(receiver, addr, flags);
                     }
                 }
-                r = activity.changed() => if r.is_err() { return },
-                r = link.changed() => { if r.is_err() { return } break }
+                r = activity.changed() => if r.is_err() { break 'links },
+                r = link.changed() => { if r.is_err() { break 'links } break }
                 r = refresh.recv() => {
-                    if r.is_none() { return }
+                    if r.is_none() { break 'links }
                     tried.clear();
                     nearby.clear();
                 }
+                _ = &mut stop => break 'links,
             }
         }
     }
+    wake.set(false).await;
 }
 
 #[cfg(test)]
@@ -341,5 +376,21 @@ mod tests {
         assert_eq!(kind("", "Someone's MacBook"), "laptop");
         assert_eq!(kind("iMac21,1", ""), "desktop");
         assert_eq!(kind("Linux", ""), "headless");
+        assert_eq!(kind("", "Studio"), "unknown");
+    }
+
+    #[test]
+    fn nobody_is_forgotten_for_not_being_asked() {
+        let nearby = Nearby::default();
+        let at = SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 8770, 0, 7);
+        nearby.upsert(receiver("Phone", "iPhone18,2"), at, 1);
+        let Some(long_ago) = Instant::now().checked_sub(FORGET * 2) else { return };
+        nearby.devices.lock().unwrap()[0].seen = long_ago;
+        nearby.nobody_left();
+        nearby.prune();
+        assert!(nearby.get("Phone|iPhone18,2").is_some());
+        nearby.devices.lock().unwrap()[0].seen = long_ago;
+        nearby.prune();
+        assert!(nearby.get("Phone|iPhone18,2").is_none());
     }
 }

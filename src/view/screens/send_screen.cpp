@@ -94,6 +94,27 @@ void SendScreen::changed_cb(lv_observer_t* observer, lv_subject_t* subject) {
     }
 }
 
+int SendScreen::cursor() {
+    const auto& devices = net::Service::instance().state().devices;
+    const auto& selected = view_model().selected_device();
+    for (std::size_t row = 0; row < devices.size(); ++row) {
+        if (devices[row].fingerprint == selected) {
+            return static_cast<int>(row);
+        }
+    }
+    return -1;
+}
+
+void SendScreen::select_row(int row) {
+    const auto& devices = net::Service::instance().state().devices;
+    if (devices.empty()) {
+        return;
+    }
+    row = std::clamp(row, 0, static_cast<int>(devices.size()) - 1);
+    view_model().set_selected_device(devices[row].fingerprint);
+    render();
+}
+
 void SendScreen::render() {
     const auto& state = net::Service::instance().state();
     const auto& selection = view_model().selection();
@@ -135,19 +156,16 @@ void SendScreen::render() {
 
     lv_obj_clean(list_);
     const int count = static_cast<int>(state.devices.size());
-    // The cursor follows its device, not its row: phones come and go while
-    // the list is open, and Enter must not send to whoever moved up.
-    int cursor = view_model().selected_device();
-    if (!cursor_key_.empty()) {
-        for (int index = 0; index < count; ++index) {
-            if (state.devices[index].fingerprint == cursor_key_) {
-                cursor = index;
-            }
-        }
+    // The cursor follows its device, not its row: phones come and go while the
+    // list is open, and Enter must not send to whoever moved up. If its device
+    // is gone, no row has it until that one is back or the user picks another.
+    if (count > 0 && view_model().selected_device().empty()) {
+        view_model().set_selected_device(state.devices.front().fingerprint);
     }
-    cursor = count > 0 ? std::clamp(cursor, 0, count - 1) : 0;
-    view_model().set_selected_device(cursor);
-    cursor_key_ = count > 0 ? state.devices[cursor].fingerprint : std::string{};
+    const int cursor = this->cursor();
+    if (cursor >= 0) {
+        last_row_ = cursor;
+    }
 
     if (count == 0) {
         auto* empty = lv_label_create(list_);
@@ -218,12 +236,12 @@ void SendScreen::render() {
 
 void SendScreen::send_to_selected() {
     auto& service = net::Service::instance();
-    const auto& devices = service.state().devices;
-    const int cursor = view_model().selected_device();
-    if (cursor < 0 || cursor >= static_cast<int>(devices.size())) {
+    const int row = cursor();
+    if (row < 0) {
+        select_row(last_row_); // Enter picks first; only the next one sends
         return;
     }
-    const auto& device = devices[cursor];
+    const auto device = service.state().devices[row];
     const auto& selection = view_model().selection();
     if (selection.empty()) {
         view_model().compose_to(device.fingerprint, device.alias);
@@ -235,26 +253,17 @@ void SendScreen::send_to_selected() {
 }
 
 bool SendScreen::on_key(uint32_t key) {
-    const int count = static_cast<int>(net::Service::instance().state().devices.size());
-    const int cursor = view_model().selected_device();
+    const int row = cursor();
     switch (key) {
         case LV_KEY_UP:
-            if (cursor > 0) {
-                cursor_key_.clear();
-                view_model().set_selected_device(cursor - 1);
-                render();
-            }
+            select_row(row < 0 ? last_row_ : row - 1);
             return true;
         case LV_KEY_DOWN:
-            if (cursor + 1 < count) {
-                cursor_key_.clear();
-                view_model().set_selected_device(cursor + 1);
-                render();
-            }
+            select_row(row < 0 ? last_row_ : row + 1);
             return true;
         case LV_KEY_ENTER:
             if (net::Service::instance().state().radio == net::ServiceState::Radio::NeedsSetup) {
-                net::Setup::instance().begin();
+                net::radio_setup::begin();
                 return true;
             }
             send_to_selected();

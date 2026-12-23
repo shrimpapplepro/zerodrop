@@ -54,7 +54,7 @@ run 8-country-of-the-device debian:trixie-slim "$get python3 curl ca-certificate
      sh /t/setup.sh pi; echo exit=\$?; show" &
 old() { echo "curl -fsSLo /tmp/old.deb https://github.com/shrimpapplepro/zerodrop/releases/download/owly-$1/owly_$1_arm64.deb && apt-get -qq install -y --no-install-recommends /tmp/old.deb >/dev/null 2>&1; dpkg-query -W -f='RESULT before \${Version}\n' owly"; }
 restarts='printf "#!/bin/sh\necho RESULT systemctl \$*\n" > /usr/bin/systemctl; chmod +x /usr/bin/systemctl'
-for v in 0.5.0-1 0.5.0-1zerodrop1; do
+for v in 0.5.0-1 0.5.0-1zerodrop1 0.5.0-1zerodrop2; do
 run 9-updates-owly-$v debian:trixie-slim "$get python3 curl ca-certificates >/dev/null 2>&1; $serve
      $(old $v); $restarts
      sh /t/setup.sh pi; echo exit=\$?; dpkg-query -W -f='RESULT after \${Version}\n' owly; show" &

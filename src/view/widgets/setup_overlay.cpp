@@ -7,10 +7,12 @@
 #include "setup_overlay.h"
 
 #include "airdrop_service.h"
+#include "app_update.h"
 #include "asset_manager.h"
 #include "label_util.h"
 #include "linux_input.h"
 #include "radio_setup.h"
+#include "root_task.h"
 #include "theme.h"
 #include "ui_const.h"
 
@@ -84,44 +86,86 @@ SetupOverlay::SetupOverlay(viewmodel::BaseViewModel& view_model, app::AssetManag
     lv_obj_set_style_text_font(hint_, load(assets, "inter-semibold.ttf", 12, &lv_font_montserrat_12), 0);
     lv_obj_align(hint_, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 
-    lv_subject_add_observer_obj(net::Setup::instance().revision_subject(), changed_cb, root_, this);
+    lv_subject_add_observer_obj(net::RootTask::instance().revision_subject(), changed_cb, root_, this);
+    lv_subject_add_observer_obj(net::AppUpdate::instance().revision_subject(), offer_cb, root_, this);
+    lv_subject_add_observer_obj(net::Service::instance().revision_subject(), offer_cb, root_, this);
+    lv_subject_add_observer_obj(view_model_.current_page_subject(), offer_cb, root_, this);
     lv_subject_add_observer_obj(view_model_.dark_mode_subject(), changed_cb, root_, this);
-    lv_subject_add_observer_obj(net::Service::instance().revision_subject(), service_cb, root_, this);
     platform::set_modal_key_handler(key_handler, this);
-    net::Setup::instance().check_installed();
+    net::radio_setup::check_installed();
+    waiting_ = lv_timer_create(waiting_cb, 250, this);
 }
 
 SetupOverlay::~SetupOverlay() {
     platform::set_modal_key_handler(TransferOverlay::key_handler, &transfers_);
+    if (waiting_) {
+        lv_timer_delete(waiting_);
+    }
     if (root_ && lv_obj_is_valid(root_)) {
         lv_obj_delete(root_); // also removes the observers bound to it
     }
 }
 
+// Until dpkg has said which Owly is installed.
+void SetupOverlay::waiting_cb(lv_timer_t* timer) {
+    if (net::radio_setup::checked()) {
+        auto* self = static_cast<SetupOverlay*>(lv_timer_get_user_data(timer));
+        self->waiting_ = nullptr;
+        lv_timer_delete(timer);
+        self->offer();
+    }
+}
+
 void SetupOverlay::changed_cb(lv_observer_t* observer, lv_subject_t*) {
-    static_cast<SetupOverlay*>(lv_observer_get_user_data(observer))->render();
+    auto* self = static_cast<SetupOverlay*>(lv_observer_get_user_data(observer));
+    self->render();
+    self->offer(); // one card may have kept another one waiting
 }
 
-void SetupOverlay::service_cb(lv_observer_t* observer, lv_subject_t*) {
-    static_cast<SetupOverlay*>(lv_observer_get_user_data(observer))->offer_once();
+void SetupOverlay::offer_cb(lv_observer_t* observer, lv_subject_t*) {
+    auto* self = static_cast<SetupOverlay*>(lv_observer_get_user_data(observer));
+    self->offer();
+    if (net::AppUpdate::instance().restart_wanted()) {
+        self->render();
+    }
 }
 
-void SetupOverlay::offer_once() {
+void SetupOverlay::offer() {
     using Radio = net::ServiceState::Radio;
-    const auto radio = net::Service::instance().state().radio;
-    const bool update = radio == Radio::Up && net::Setup::instance().outdated();
-    if (offered_ || !(radio == Radio::NeedsSetup || update) || !model::is_tab(view_model_.current_page())) {
+    auto& service = net::Service::instance();
+    auto& update = net::AppUpdate::instance();
+    // Not over something else, and not into a name someone is typing.
+    const auto& state = service.state();
+    if (store_notice_ || net::RootTask::instance().stage() != net::RootTask::Stage::Idle ||
+        update.restart_wanted() || !model::is_tab(view_model_.current_page()) || platform::taking_text() ||
+        state.request || state.transfer || state.popup) {
         return;
     }
-    offered_ = true;
-    updating_ = update;
-    net::Setup::instance().begin();
+    const bool needs_radio = net::radio_setup::checked() &&
+                             (state.radio == Radio::NeedsSetup ||
+                              (state.radio == Radio::Up && net::radio_setup::outdated()));
+    // The app before the radio: its new version may bring a newer Owly along.
+    if (update.should_offer()) {
+        update.offered();
+        grace_.start();
+        if (update.options().source == net::AppUpdate::Source::Store) {
+            store_notice_ = true;
+            render();
+        } else {
+            update.begin();
+        }
+    } else if (needs_radio && !radio_offered_) {
+        radio_offered_ = true;
+        grace_.start();
+        net::radio_setup::begin();
+    }
 }
 
 void SetupOverlay::render() {
-    using Stage = net::Setup::Stage;
-    const auto& setup = net::Setup::instance();
-    const auto stage = setup.stage();
+    using Stage = net::RootTask::Stage;
+    const auto& task = net::RootTask::instance();
+    const auto& update = net::AppUpdate::instance();
+    const auto stage = task.stage();
     const auto colors = view::palette(view_model_.is_dark_mode());
 
     // The password takes letters, so F/Z/X/C must not steer meanwhile.
@@ -129,12 +173,13 @@ void SetupOverlay::render() {
         typing_ = !typing_;
         platform::set_text_input_mode(typing_);
     }
-    if (stage == Stage::Idle) {
-        lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
-        updating_ = false;
+    // After an update the app starts again, but not in the middle of a transfer.
+    const bool restarting = update.restart_wanted() && !net::Service::instance().busy();
+    if (stage == Stage::Idle && !store_notice_ && !restarting) {
+        view::set_visible_if_changed(root_, false);
         return;
     }
-    lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
+    view::set_visible_if_changed(root_, true);
 
     const char* icon = view::ICON_BROADCAST;
     lv_color_t accent = colors.primary;
@@ -145,40 +190,45 @@ void SetupOverlay::render() {
     lv_color_t note_color = colors.text;
     switch (stage) {
         case Stage::Confirm:
-            title = updating_ ? "Update AirDrop's radio?" : "Set up AirDrop?";
-            body = updating_ ? "A newer Owly, much faster with an MT7612U adapter. 3 MB, from "
-                               "ZeroDrop's GitHub page."
-                   : net::Setup::owly_installed() && !setup.outdated()
-                       ? "Lets this app turn on the AirDrop radio, and sets up the USB Wi-Fi adapter."
-                       : "AirDrop needs Owly, a small open-source system service. This installs it (3 MB, "
-                         "from ZeroDrop's GitHub page) and sets up the USB Wi-Fi adapter.";
-            note = setup.sudo() == net::Setup::Sudo::NeedsPassword ? "Asks for your sudo password, once."
-                                                                   : "Runs with sudo, once.";
-            hint = updating_ ? "OK Update          ESC Not now" : "OK Set up          ESC Not now";
+            title = task.work().question;
+            body = task.work().explanation;
+            note = task.sudo() == net::RootTask::Sudo::NeedsPassword ? "Asks for your sudo password, once."
+                                                                     : "Runs with sudo, once.";
+            hint = "OK " + task.work().yes + "          ESC Not now";
             break;
         case Stage::Password:
             title = "Your sudo password";
-            body = updating_ ? "To update AirDrop's radio. It isn't saved." : "To set up AirDrop. It isn't saved.";
-            if (setup.bad_password()) {
+            body = task.work().purpose + " It isn't saved.";
+            if (task.bad_password()) {
                 note = "Wrong password. Try again.";
                 note_color = colors.error;
             }
             hint = "OK Continue          ESC Cancel";
             break;
         case Stage::Running:
-            title = updating_ ? "Updating AirDrop's radio..." : "Setting up AirDrop...";
-            body = setup.step();
-            note = setup.detail();
+            title = task.work().running;
+            body = task.step();
+            note = task.detail();
             hint = "This can take a minute.";
             break;
         case Stage::Failed:
             icon = view::ICON_X_CIRCLE;
             accent = colors.error;
-            title = updating_ ? "The update didn't finish" : "Setup didn't finish";
-            body = setup.error();
+            title = task.work().failed;
+            body = task.error();
             hint = "OK Try again          ESC Close";
             break;
         case Stage::Idle:
+            icon = view::ICON_CHECK_CIRCLE;
+            if (restarting) {
+                title = update.options().name + " " + update.latest().version + " is installed";
+                body = "Starting it...";
+            } else {
+                icon = view::ICON_DOWNLOAD;
+                title = update.options().name + " " + update.latest().version + " is out";
+                body = "This is " + update.options().version + ". Open the Store to update it.";
+                hint = "OK Close";
+            }
             break;
     }
 
@@ -192,62 +242,69 @@ void SetupOverlay::render() {
     lv_obj_set_style_text_color(body_, colors.text, 0);
     view::set_label_text_if_changed(note_, note.c_str());
     lv_obj_set_style_text_color(note_, note_color, 0);
-    lv_obj_set_style_text_opa(note_, setup.bad_password() ? LV_OPA_COVER : LV_OPA_70, 0);
+    lv_obj_set_style_text_opa(note_, task.bad_password() ? LV_OPA_COVER : LV_OPA_70, 0);
     view::set_label_text_if_changed(hint_, hint.c_str());
     lv_obj_set_style_text_color(hint_, colors.primary, 0);
 
     view::set_visible_if_changed(field_, stage == Stage::Password);
     if (stage == Stage::Password) {
         std::string dots;
-        for (std::size_t i = 0; i < setup.password_length() && i < 30; ++i) {
+        for (std::size_t i = 0; i < task.password_length() && i < 30; ++i) {
             dots += "\xE2\x80\xA2";
         }
         view::set_label_text_if_changed(dots_, (dots + "_").c_str());
         lv_obj_set_style_text_color(dots_, colors.text, 0);
         lv_obj_set_style_bg_color(field_, colors.button, 0);
-        lv_obj_set_style_border_color(field_, setup.bad_password() ? colors.error : colors.primary, 0);
+        lv_obj_set_style_border_color(field_, task.bad_password() ? colors.error : colors.primary, 0);
     }
 }
 
 bool SetupOverlay::key_handler(uint32_t key, void* user_data) {
     auto* self = static_cast<SetupOverlay*>(user_data);
-    if (net::Setup::instance().stage() != net::Setup::Stage::Idle) {
-        return self->on_key(key);
+    if (net::RootTask::instance().stage() != net::RootTask::Stage::Idle || self->store_notice_) {
+        return self->grace_.swallows() || self->on_key(key);
     }
     return TransferOverlay::key_handler(key, &self->transfers_);
 }
 
 bool SetupOverlay::on_key(uint32_t key) {
-    using Stage = net::Setup::Stage;
-    auto& setup = net::Setup::instance();
-    switch (setup.stage()) {
+    using Stage = net::RootTask::Stage;
+    auto& task = net::RootTask::instance();
+    const bool enter = key == LV_KEY_ENTER;
+    const bool escape = key == LV_KEY_ESC;
+    switch (task.stage()) {
         case Stage::Confirm:
-            if (key == LV_KEY_ENTER) {
-                setup.confirm();
-            } else if (key == LV_KEY_ESC) {
-                setup.cancel();
+            if (enter) {
+                task.confirm();
+            } else if (escape) {
+                task.cancel();
             }
             break;
         case Stage::Password:
-            if (key == LV_KEY_ENTER) {
-                setup.submit();
-            } else if (key == LV_KEY_ESC) {
-                setup.cancel();
+            if (enter) {
+                task.submit();
+            } else if (escape) {
+                task.cancel();
             } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) {
-                setup.backspace();
+                task.backspace();
             } else if (key >= 32 && key < 127) {
-                setup.type(static_cast<char>(key));
+                task.type(static_cast<char>(key));
             }
             break;
         case Stage::Failed:
-            if (key == LV_KEY_ENTER) {
-                setup.begin();
-            } else if (key == LV_KEY_ESC) {
-                setup.cancel();
+            if (enter) {
+                task.again();
+            } else if (escape) {
+                task.cancel();
             }
             break;
         case Stage::Running: // nothing may interrupt a root job
+            break;
         case Stage::Idle:
+            if (enter || escape) {
+                store_notice_ = false;
+                render();
+            }
             break;
     }
     return true;

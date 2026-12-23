@@ -11,18 +11,19 @@
 #include "linux_input.h"
 #include "theme.h"
 #include "airdrop_service.h"
+#include "app_update.h"
 
 #include <string>
 
 namespace screen {
 namespace {
 
-constexpr int kRowHeight = 20;
+constexpr int kRowHeight = 17; // seven rows fill the 120 px
 constexpr std::size_t kMaxInput = 120;
 
 const char* row_label(int row) {
     static constexpr const char* kLabels[] = {
-        "Device name", "Auto accept", "Save to", "Dark mode", "Adapter", "About",
+        "Device name", "Auto accept", "Save to", "Dark mode", "Update check", "Adapter", "About",
     };
     return kLabels[row];
 }
@@ -59,11 +60,12 @@ void SettingsScreen::build_content(lv_obj_t* content) {
     lv_obj_remove_style_all(list_);
     lv_obj_set_size(list_, LV_PCT(100), LV_PCT(100));
     lv_obj_set_flex_flow(list_, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_hor(list_, 4, 0); // six 20 px rows fill the 120 px exactly
+    lv_obj_set_style_pad_hor(list_, 4, 0);
     lv_obj_set_scroll_dir(list_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list_, LV_SCROLLBAR_MODE_OFF);
 
     reactive::observe_obj(content, net::Service::instance().revision_subject(), changed_cb, this);
+    reactive::observe_obj(content, net::AppUpdate::instance().revision_subject(), changed_cb, this);
     reactive::observe_obj(content, view_model().dark_mode_subject(), changed_cb, this);
     install_key_handler();
     render();
@@ -94,6 +96,8 @@ std::string SettingsScreen::value_of(Row row) {
             return !options.destination.empty() ? options.destination : state.destination;
         case Row::DarkMode:
             return view_model().is_dark_mode() ? "On" : "Off";
+        case Row::UpdateCheck:
+            return options.update_check ? "On  (once a day)" : "Off";
         case Row::Adapter:
             switch (state.radio) {
                 case net::ServiceState::Radio::Up:
@@ -109,10 +113,28 @@ std::string SettingsScreen::value_of(Row row) {
             }
             return {};
         case Row::About:
-            return "ZeroDrop " APP_VERSION " on Owly";
+            return about();
         default:
             return {};
     }
+}
+
+std::string SettingsScreen::about() const {
+    const auto& update = net::AppUpdate::instance();
+    const bool active = static_cast<Row>(cursor_) == Row::About;
+    switch (update.state()) {
+        case net::AppUpdate::State::Checking:
+            return "Looking for a newer version...";
+        case net::AppUpdate::State::Available:
+            return APP_VERSION "  ·  " + update.latest().version + " is out";
+        case net::AppUpdate::State::Current:
+            return "ZeroDrop " APP_VERSION ", the newest";
+        case net::AppUpdate::State::Failed:
+            return "Could not look. No internet?";
+        case net::AppUpdate::State::Idle:
+            break;
+    }
+    return active ? APP_VERSION "  ·  OK looks for updates" : "ZeroDrop " APP_VERSION " on Owly";
 }
 
 void SettingsScreen::render() {
@@ -122,7 +144,7 @@ void SettingsScreen::render() {
     for (int index = 0; index < static_cast<int>(Row::Count); ++index) {
         const auto row_kind = static_cast<Row>(index);
         const bool active = index == cursor_;
-        const bool info = row_kind == Row::Adapter || row_kind == Row::About;
+        const bool info = row_kind == Row::Adapter || (row_kind == Row::About && !active);
 
         auto* row = lv_obj_create(list_);
         lv_obj_remove_style_all(row);
@@ -176,6 +198,13 @@ void SettingsScreen::activate() {
         service.update_options(options);
     } else if (row == Row::DarkMode) {
         view_model().toggle_dark_mode();
+    } else if (row == Row::UpdateCheck) {
+        auto options = service.options();
+        options.update_check = !options.update_check;
+        service.update_options(options);
+        net::AppUpdate::instance().set_automatic(options.update_check);
+    } else if (row == Row::About) {
+        net::AppUpdate::instance().look();
     }
     render();
 }

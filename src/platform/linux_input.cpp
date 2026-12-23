@@ -452,6 +452,19 @@ lv_indev_t* try_create_keypad(const char* path) {
     return create_keypad_from_fd(fd);
 }
 
+// A keyboard that is gone: switched off, out of range, unplugged. Its
+// descriptor stays readable forever, so waiting on it would never sleep.
+void drop_keypad(lv_indev_t* indev) {
+    LV_LOG_USER("a keyboard was disconnected");
+    lv_indev_delete(indev); // evdev_delete_cb closes it and takes it off the list
+    // Whatever was held on it is not coming back up.
+    shift_held = false;
+    last_key_pressed = false;
+    if (esc_listener) {
+        esc_listener(false);
+    }
+}
+
 void discover_keypads(lv_display_t* display) {
     const char* configured_device = APP_KEY_INPUT_DEVICE;
     if (configured_device[0] != '\0') {
@@ -546,7 +559,9 @@ void wait_for_key_input(int timeout_ms) {
         }
     }
     for (nfds_t i = 1; i < count; ++i) {
-        if (fds[i].revents & POLLIN) {
+        if (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            drop_keypad(owners[i]);
+        } else if (fds[i].revents & POLLIN) {
             lv_indev_read(owners[i]);
         }
     }
@@ -573,6 +588,10 @@ void attach_key_router(lv_indev_t* indev) {
 
 void set_text_input_mode(bool enabled) {
     text_input_mode = enabled;
+}
+
+bool taking_text() {
+    return text_input_mode;
 }
 
 void set_screen_key_handler(ScreenKeyHandler handler, void* user_data) {

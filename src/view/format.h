@@ -55,6 +55,7 @@ inline const char* device_icon(const std::string& type) {
     if (type == "web") return ICON_GLOBE;
     if (type == "headless") return ICON_TERMINAL;
     if (type == "server") return ICON_SERVER;
+    if (type == "unknown") return ICON_BROADCAST;
     return ICON_LAPTOP;
 }
 

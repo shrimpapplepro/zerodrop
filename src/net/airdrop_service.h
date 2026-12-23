@@ -26,6 +26,7 @@ namespace net {
 // which only fills a queue that poll() drains.
 //
 // Screens observe revision_subject() and re-read state() when it changes.
+// A transfer's bytes, several times a second, only bump progress_subject().
 
 struct Device {
     std::string fingerprint;
@@ -74,6 +75,7 @@ struct Transfer {
 };
 
 struct InboxItem {
+    uint32_t id{0}; // stays with the item while others arrive above it
     bool is_link{false};
     std::string from;
     std::string text;                // the link, or a summary of the files
@@ -113,6 +115,7 @@ struct ServiceOptions {
     std::string destination; // empty: the daemon uses ~/Downloads
     std::string log_path;    // the daemon's stderr; empty discards it
     bool auto_accept{false}; // accept every request without asking
+    bool update_check{true}; // look for a newer ZeroDrop once a day; see app_update.h
 };
 
 // The user-editable part of ServiceOptions, persisted as key=value lines.
@@ -135,7 +138,12 @@ public:
 
     const ServiceState& state() const { return state_; }
     lv_subject_t* revision_subject() { return &revision_; }
+    lv_subject_t* progress_subject() { return &progress_; }
 
+    // Someone is waiting for an answer, or files are on their way.
+    bool busy() const;
+
+    // Looks again, and starts the daemon if it isn't running.
     void refresh();
     // The Send tab is open: look for receivers. Searching costs battery and
     // Bluetooth, so it stops soon after the tab closes.
@@ -161,14 +169,25 @@ private:
     void poll();
     void apply(const std::string& line);
     void changed();
+    void add_to_inbox(InboxItem item);
+    void daemon_ended();
+    void restart();
+    void close_daemon();
     static void poll_timer_cb(lv_timer_t* timer);
+    static void restart_cb(lv_timer_t* timer);
 
     ServiceOptions options_;
     std::string settings_path_;
     ServiceState state_;
     lv_subject_t revision_{};
     int32_t revision_value_{0};
+    lv_subject_t progress_{};
+    int32_t progress_value_{0};
+    uint32_t last_inbox_id_{0};
     lv_timer_t* poll_timer_{nullptr};
+    lv_timer_t* restart_timer_{nullptr};
+    int crashes_{0}; // in a row, each soon after the start
+    int64_t started_ms_{0};
 
     pid_t pid_{-1};
     int stdin_fd_{-1};

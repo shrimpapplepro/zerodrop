@@ -26,7 +26,7 @@ use owly_airdrop::driver::sender::Payload;
 use owly_airdrop::proto::messages::Offer;
 use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use ipc::{Command, emit, log};
@@ -38,6 +38,10 @@ use util::{Speed, as_link, clean, human_bytes, or_unknown, plural};
 /// An accepted sender that brings nothing for this long has left. The
 /// protocol closes the connection after 60 s, without telling us.
 const SILENT_LIMIT: Duration = Duration::from_secs(65);
+
+/// Never filled by a transfer, since the system needs some room to go on: a
+/// twentieth of the disk, but no more than this.
+const KEEP_FREE: u64 = 200_000_000;
 
 struct Args {
     name: String,
@@ -132,6 +136,7 @@ fn main() {
         .unwrap_or_else(|| home().join(".cache"))
         .join("zerodrop");
     let _ = std::fs::create_dir_all(&cache);
+    sweep_texts(&cache);
     let _ = crypto(slow_aes()).install_default();
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
@@ -190,7 +195,9 @@ async fn serve(args: Args, scratch: PathBuf) {
         "auto_accept": args.auto_accept,
     }));
     tokio::spawn(radio::run(link_tx, retry_rx));
-    tokio::spawn(nearby::run(nearby.clone(), args.name.clone(), link.clone(), activity_rx, refresh_rx));
+    let (stop_search, stopped) = oneshot::channel();
+    let search =
+        tokio::spawn(nearby::run(nearby.clone(), args.name.clone(), link.clone(), activity_rx, refresh_rx, stopped));
 
     let mut app = App {
         link: link.clone(),
@@ -239,9 +246,18 @@ async fn serve(args: Args, scratch: PathBuf) {
     if let Some(task) = app.outgoing.take() {
         task.abort();
     }
-    if let Some(receiving) = app.receiving.take() {
-        receiving.close().await;
-    }
+    drop(stop_search);
+    let receiving = app.receiving.take();
+    tokio::join!(
+        async {
+            if let Some(receiving) = receiving {
+                receiving.close().await;
+            }
+        },
+        async {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), search).await;
+        },
+    );
     // Leaving the bus ends the lease, and owlyd gives the adapter back.
     emit(json!({"ev": "stopped"}));
 }
@@ -346,6 +362,17 @@ impl App {
             request.decline();
             return;
         }
+        // Better now than after most of it has arrived.
+        let size = offer_size(&request.ask.offer);
+        if let Some(room) = room_in(&self.args.destination)
+            && size > room
+        {
+            request.decline();
+            let text =
+                format!("{alias} wants to send {}, but there is only room for {}.", human_bytes(size), human_bytes(room));
+            emit(json!({"ev": "recv_done", "ok": false, "alias": alias, "text": text, "files": 0, "paths": []}));
+            return;
+        }
         if self.args.auto_accept {
             self.accept(request);
             return;
@@ -359,7 +386,7 @@ impl App {
         };
         emit(json!({
             "ev": "request", "alias": alias, "model": clean(&request.ask.sender_model_name, 32),
-            "count": files.len(), "total": offer_size(&request.ask.offer), "link": link,
+            "count": files.len(), "total": size, "link": link,
             "files": files.iter().take(8).collect::<Vec<_>>(),
         }));
         self.pending = Some(request);
@@ -455,10 +482,21 @@ impl App {
         }
     }
 
+    fn busy(&self) -> bool {
+        let busy = self.outgoing.is_some() || self.incoming.is_some() || self.pending.is_some();
+        if busy {
+            emit(json!({"ev": "error", "text": "Busy with another transfer"}));
+        }
+        busy
+    }
+
     fn send_text(&mut self, fp: String, text: String) {
         if let Some(link) = as_link(&text) {
             self.send(fp, Payload::Urls(vec![link]), true, None);
             return;
+        }
+        if self.busy() {
+            return; // and leave the file of the text on its way alone
         }
         let path = self.scratch.join(text_name(&self.args.name));
         match std::fs::write(&path, format!("{}\n", text.trim_end())) {
@@ -468,8 +506,7 @@ impl App {
     }
 
     fn send(&mut self, key: String, payload: Payload, link: bool, scratch: Option<PathBuf>) {
-        if self.outgoing.is_some() || self.incoming.is_some() || self.pending.is_some() {
-            emit(json!({"ev": "error", "text": "Busy with another transfer"}));
+        if self.busy() {
             return;
         }
         let alias = key.split('|').next().unwrap_or_default().to_string();
@@ -506,10 +543,32 @@ fn offer_size(offer: &Offer) -> u64 {
     }
 }
 
+/// How much may still arrive in this folder.
+fn room_in(folder: &Path) -> Option<u64> {
+    let disk = rustix::fs::statvfs(folder).ok()?;
+    Some(room(disk.f_bavail * disk.f_frsize, disk.f_blocks * disk.f_frsize))
+}
+
+fn room(free: u64, disk: u64) -> u64 {
+    free.saturating_sub(KEEP_FREE.min(disk / 20))
+}
+
+const TEXT_PREFIX: &str = "Text from ";
+
 /// The name a typed text arrives under.
 fn text_name(from: &str) -> PathBuf {
     let from: String = from.chars().map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c }).collect();
-    Path::new(&format!("Text from {from}.txt")).into()
+    Path::new(&format!("{TEXT_PREFIX}{from}.txt")).into()
+}
+
+/// Texts that were on their way when the power went.
+fn sweep_texts(scratch: &Path) {
+    let Ok(entries) = std::fs::read_dir(scratch) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(TEXT_PREFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +579,28 @@ mod tests {
     fn a_text_file_name_has_no_path_in_it() {
         assert_eq!(text_name("../../a:b"), PathBuf::from("Text from ..-..-a-b.txt"));
         assert_eq!(text_name("Zero"), PathBuf::from("Text from Zero.txt"));
+    }
+
+    #[test]
+    fn only_old_texts_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join(text_name("Zero"));
+        std::fs::write(&text, "hello").unwrap();
+        std::fs::write(dir.path().join("other"), "x").unwrap();
+        sweep_texts(dir.path());
+        assert!(!text.exists());
+        assert!(dir.path().join("other").exists());
+    }
+
+    #[test]
+    fn room_is_what_is_free_less_a_reserve() {
+        const MB: u64 = 1_000_000;
+        assert_eq!(room(8_000 * MB, 32_000 * MB), 7_800 * MB);
+        assert_eq!(room(150 * MB, 32_000 * MB), 0);
+        // A small disk isn't full for having less than that.
+        assert_eq!(room(190 * MB, 200 * MB), 180 * MB);
+        assert!(room_in(Path::new("/")).is_some());
+        assert!(room_in(Path::new("/no/such/folder")).is_none());
     }
 
     #[test]

@@ -56,15 +56,18 @@ const char* file_icon(const fs::path& path) {
 uint64_t size_of(const fs::path& path, std::size_t& budget) {
     std::error_code error;
     if (fs::is_regular_file(path, error)) {
-        return fs::file_size(path, error);
+        const auto size = fs::file_size(path, error);
+        return error ? 0 : size; // -1 when it can't be read
     }
     uint64_t total = 0;
     for (auto it = fs::recursive_directory_iterator(path, fs::directory_options::skip_permission_denied, error);
          !error && it != fs::recursive_directory_iterator() && budget > 0;
          it.increment(error)) {
         --budget;
-        if (it->is_regular_file(error)) {
-            total += it->file_size(error);
+        std::error_code entry_error;
+        if (it->is_regular_file(entry_error)) {
+            const auto size = it->file_size(entry_error);
+            total += entry_error ? 0 : size;
         }
     }
     return total;
@@ -131,7 +134,8 @@ void FilesScreen::open(const fs::path& directory, const std::string& focus) {
             if (!it->is_regular_file(entry_error)) {
                 continue;
             }
-            entry.size = it->file_size(entry_error);
+            const auto size = it->file_size(entry_error);
+            entry.size = entry_error ? 0 : size;
         }
         entry.modified = it->last_write_time(entry_error);
         entries.push_back(std::move(entry));

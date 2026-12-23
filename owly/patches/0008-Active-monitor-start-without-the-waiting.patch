@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:20:00 +0800
+Subject: [PATCH] Active monitor: start without the waiting
+
+Of the 9 s a start took on a Raspberry Pi with an MT7612U, 5 were spent
+waiting for a regulatory domain that the kernel wasn't going to apply, one
+tuning to 20 MHz right before 80, and 0.8 in case wpa_supplicant was late.
+- The overlap of two domains, "98", is taken as it is, and neither waited out
+  nor asked for when the session ends.
+- 80 MHz comes first, and 20 only if the card won't have it.
+- wpa_supplicant is asked whether it still has the station.
+
+---
+ crates/owly-radio/src/injection/setup.rs |  91 +++++++++++++-------
+ crates/owly-radio/src/sys.rs             |  25 ++++++
+ crates/owly-radio/tests/injection.rs     | 139 +++++++++++++++++++++++++------
+ 3 files changed, 199 insertions(+), 56 deletions(-)
+
+diff --git a/crates/owly-radio/src/injection/setup.rs b/crates/owly-radio/src/injection/setup.rs
+index 448aefd..ff0ceb8 100644
+--- a/crates/owly-radio/src/injection/setup.rs
++++ b/crates/owly-radio/src/injection/setup.rs
+@@ -23,10 +23,16 @@ use crate::sys::Ops;
+ 
+ /// How long the active monitor has to take a channel while it's busy.
+ const BUSY_WAIT: Duration = Duration::from_millis(500);
+-/// How many looks, 50 ms apart, find the station still a monitor before the
+-/// active one's channel is taken for good. wpa_supplicant has let go of it
+-/// 0.6 s after NetworkManager.
++/// How long wpa_supplicant gets to let go of the station. It has taken 0.6 s
++/// after NetworkManager did.
++const LET_GO: Duration = Duration::from_secs(1);
++/// Where it can't be asked whether it has: how many looks, 50 ms apart, find
++/// the station still a monitor before the active one's channel is taken for
++/// good.
+ const STEADY: u32 = 16;
++/// What the kernel calls the overlap of two regulatory domains, such as the
++/// AP's and the user's. It ignores what else a user asks for then.
++const OVERLAP: &str = "98";
+ /// How often [`Setup::wait`] looks.
+ const POLL: Duration = Duration::from_millis(50);
+ 
+@@ -448,7 +454,11 @@ impl Setup<'_> {
+             .as_ref()
+             .is_some_and(|w| w.self_managed_reg);
+         let current = ops.regdom();
+-        if self_managed || current.as_deref() == Some(country.as_str()) {
++        if self_managed
++            || current
++                .as_deref()
++                .is_some_and(|c| c == country || c == OVERLAP)
++        {
+             return Ok(());
+         }
+         self.record(Step::Regdom {
+@@ -460,12 +470,21 @@ impl Setup<'_> {
+             ))
+         })?;
+         let end = Instant::now() + Duration::from_secs(5);
+-        while ops.regdom().as_deref() != Some(country.as_str()) {
+-            if Instant::now() >= end {
+-                tracing::warn!("the kernel didn't apply regulatory domain {country} in 5 s");
+-                break;
++        loop {
++            match ops.regdom().as_deref() {
++                Some(c) if c == country => break,
++                Some(OVERLAP) => {
++                    tracing::info!(
++                        "the kernel overlaps {country}'s regulatory domain with the AP's"
++                    );
++                    break;
++                }
++                _ if Instant::now() >= end => {
++                    tracing::warn!("the kernel didn't apply regulatory domain {country} in 5 s");
++                    break;
++                }
++                _ => ops.sleep(Duration::from_millis(100)),
+             }
+-            ops.sleep(Duration::from_millis(100));
+         }
+         self.station.wiphy = ops.wiphy(&self.station.phy);
+         self.station.regdom = ops.regdom();
+@@ -604,6 +623,15 @@ impl Setup<'_> {
+         self.record(Step::StationType {
+             station: name.clone(),
+         })?;
++        // wpa_supplicant lets go of the station a moment after NetworkManager
++        // does, and makes it a station again as it goes: better before it's a
++        // monitor than after.
++        let mut has = None;
++        self.wait(LET_GO, || {
++            has = ops.supplicant_has(&name);
++            has != Some(true)
++        });
++        let looks = if has == Some(false) { 0 } else { STEADY };
+         ops.set_kind(&name, Kind::Monitor { active: false })
+             .and_then(|()| ops.set_up(&name, true))
+             .map_err(|e| Error::no_radio(format!("Couldn't make {name} a monitor: {e}")))?;
+@@ -613,15 +641,13 @@ impl Setup<'_> {
+         let quirk_rate = self.station.quirk.wide_tx_rate().ok().flatten();
+         let wide_rate = self.settings.wide_tx_rate.unwrap_or(quirk_rate);
+         for &f in freqs {
+-            // wpa_supplicant lets go of the station a moment after
+-            // NetworkManager does, and makes it a station again as it goes.
+-            // If that happens after the station became a monitor, cfg80211
+-            // won't tune the monitor (EBUSY) until the station is a monitor
+-            // again.
++            let wide = wide_rate.filter(|_| f > 5000);
++            // If wpa_supplicant lets go only now, cfg80211 won't tune the
++            // monitor (EBUSY) until the station is a monitor again.
+             let mut tries = 0;
+             let mut steady = 0;
+-            let mut tuned = Ok(());
+-            self.wait(BUSY_WAIT + STEADY * POLL, || {
++            let mut tuned = Ok(false);
++            self.wait(BUSY_WAIT + looks * POLL, || {
+                 if let Some(t) = ops.iface_type(&name).filter(|t| t != "monitor") {
+                     tracing::info!("{name} is {t} again; making it a monitor");
+                     // The active monitor is down meanwhile. mac80211 tunes
+@@ -637,26 +663,17 @@ impl Setup<'_> {
+                 }
+                 if steady == 0 {
+                     tries += 1;
+-                    let _ = ops.set_freq(&name, f);
+-                    tuned = ops.set_freq(MONITOR, f);
++                    tuned = tune(ops, &name, f, wide.is_some());
+                     if let Err(e) = &tuned {
+                         return e.kind() != io::ErrorKind::ResourceBusy;
+                     }
+                 }
+                 steady += 1;
+-                steady > STEADY
++                steady > looks
+             });
+             match tuned {
+-                Ok(()) => {
+-                    if let Some(rate) = wide_rate.filter(|_| f > 5000) {
+-                        match ops.set_freq_80(MONITOR, f) {
+-                            Ok(()) => self.wide_rate = Some(rate),
+-                            Err(e) => {
+-                                tracing::info!("{f} MHz stays 20 MHz wide: {e}");
+-                                let _ = ops.set_freq(MONITOR, f);
+-                            }
+-                        }
+-                    }
++                Ok(is_wide) => {
++                    self.wide_rate = wide.filter(|_| is_wide);
+                     if tries > 1 {
+                         tracing::info!("the active monitor tuned to {f} MHz after {tries} tries");
+                     }
+@@ -686,6 +703,22 @@ impl Setup<'_> {
+     }
+ }
+ 
++/// Tunes the station, now a plain monitor, and the active one with it, to
++/// 80 MHz if that's asked for and the card takes it. Says whether it did. At
++/// once rather than after 20 MHz: an MT7612U needs a second for each.
++fn tune(ops: &dyn Ops, station: &str, freq: u32, wide: bool) -> io::Result<bool> {
++    if wide {
++        let _ = ops.set_freq_80(station, freq);
++        match ops.set_freq_80(MONITOR, freq) {
++            Ok(()) => return Ok(true),
++            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Err(e),
++            Err(e) => tracing::info!("{freq} MHz stays 20 MHz wide: {e}"),
++        }
++    }
++    let _ = ops.set_freq(station, freq);
++    ops.set_freq(MONITOR, freq).map(|()| false)
++}
++
+ fn no_channels() -> Error {
+     Error::no_radio(
+         "This Wi-Fi card may not transmit on any of AirDrop's channels (6, 44, 149) here.",
+diff --git a/crates/owly-radio/src/sys.rs b/crates/owly-radio/src/sys.rs
+index b41237a..a04e085 100644
+--- a/crates/owly-radio/src/sys.rs
++++ b/crates/owly-radio/src/sys.rs
+@@ -82,6 +82,12 @@ pub trait Ops: Send + Sync {
+ 
+     /// Tells NetworkManager to manage the interface, or leave it alone.
+     fn set_managed(&self, iface: &str, managed: bool);
++    /// Whether wpa_supplicant still has the interface. `None` if it can't be
++    /// asked.
++    fn supplicant_has(&self, iface: &str) -> Option<bool> {
++        let _ = iface;
++        None
++    }
+     /// The UUID of the connection NetworkManager has up on a station.
+     fn nm_connection(&self, station: &str) -> Option<String>;
+     /// Brings a NetworkManager connection up on a station.
+@@ -341,6 +347,25 @@ impl Ops for System {
+         );
+     }
+ 
++    fn supplicant_has(&self, iface: &str) -> Option<bool> {
++        const NAME: &str = "fi.w1.wpa_supplicant1";
++        let object = "/fi/w1/wpa_supplicant1";
++        let out = Command::new("busctl")
++            .args(["--auto-start=no", "--timeout=2", "call"])
++            .args([NAME, object, NAME, "GetInterface", "s", iface])
++            .env("LC_ALL", "C")
++            .stdin(Stdio::null())
++            .output()
++            .ok()?;
++        if out.status.success() {
++            return Some(true);
++        }
++        // Its InterfaceUnknown, of which busctl prints only the text.
++        String::from_utf8_lossy(&out.stderr)
++            .contains("knows nothing about this interface")
++            .then_some(false)
++    }
++
+     fn nm_connection(&self, station: &str) -> Option<String> {
+         let out = self.output(
+             "nmcli",
+diff --git a/crates/owly-radio/tests/injection.rs b/crates/owly-radio/tests/injection.rs
+index b5b6a1c..b842e1b 100644
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -48,6 +48,8 @@ struct FakeOps {
+     /// The regulatory domain is the AP's, which the kernel forgets, for the
+     /// world's, once the station is down.
+     regdom_from_ap: bool,
++    /// The kernel overlaps the AP's domain with one that's asked for.
++    regdom_overlaps: bool,
+     /// The channels on which an ad-hoc cell starts.
+     ibss_starts: Vec<u32>,
+     /// The card refuses an ad-hoc interface beside its station.
+@@ -58,6 +60,9 @@ struct FakeOps {
+     late_supplicant: bool,
+     /// The same, but only once the monitor has its channel.
+     later_supplicant: Mutex<bool>,
++    /// wpa_supplicant can be asked, and still has the station for this many
++    /// looks. It makes it a station again as it lets go.
++    supplicant: Mutex<Option<u32>>,
+     /// The card takes no 80 MHz channel.
+     narrow: bool,
+     /// mac80211 has the plain monitor it tunes through: one that came up
+@@ -127,11 +132,13 @@ impl FakeOps {
+             freq: Some(5220),
+             regdom: Mutex::new("DE".into()),
+             regdom_from_ap: false,
++            regdom_overlaps: false,
+             ibss_starts: vec![2437, 5220, 5745],
+             ibss_refused: false,
+             fail_monitor: false,
+             late_supplicant: false,
+             later_supplicant: Mutex::new(false),
++            supplicant: Mutex::new(None),
+             narrow: false,
+             tuner: Mutex::new(false),
+             ufw: false,
+@@ -165,6 +172,27 @@ impl FakeOps {
+         self.dir.join("awdl0").exists()
+     }
+ 
++    fn tune(&self, iface: &str, freq: u32) -> io::Result<()> {
++        let mut ifaces = self.ifaces.lock().unwrap();
++        // cfg80211 tunes a monitor only while every running interface is one.
++        if iface == MONITOR && ifaces.values().any(|i| !i.kind.contains("monitor")) {
++            return Err(io::Error::from_raw_os_error(16)); // EBUSY
++        }
++        let i = ifaces
++            .get_mut(iface)
++            .ok_or_else(|| io::Error::other("ENODEV"))?;
++        // Without its tuner, mac80211 says yes and stays where it was.
++        if *self.tuner.lock().unwrap() {
++            i.freq = Some(freq);
++        }
++        if iface == MONITOR && std::mem::take(&mut *self.later_supplicant.lock().unwrap()) {
++            let station = ifaces.get_mut(STATION).unwrap();
++            (station.kind, station.freq) = ("managed".into(), None);
++            *self.tuner.lock().unwrap() = false;
++        }
++        Ok(())
++    }
++
+     fn kind(&self, iface: &str) -> Option<String> {
+         self.ifaces
+             .lock()
+@@ -249,7 +277,7 @@ impl Ops for FakeOps {
+     }
+     fn set_regdom(&self, alpha2: &str) -> io::Result<()> {
+         self.call(format!("regdom {alpha2}"));
+-        self.apply_regdom(alpha2);
++        self.apply_regdom(if self.regdom_overlaps { "98" } else { alpha2 });
+         Ok(())
+     }
+     fn add_iface(&self, phy: &str, name: &str, kind: Kind) -> io::Result<()> {
+@@ -318,33 +346,28 @@ impl Ops for FakeOps {
+         }
+         Ok(())
+     }
+-    fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
+-        self.call(format!("freq {iface} {freq}"));
+-        let mut ifaces = self.ifaces.lock().unwrap();
+-        // cfg80211 tunes a monitor only while every running interface is one.
+-        if iface == MONITOR && ifaces.values().any(|i| !i.kind.contains("monitor")) {
+-            return Err(io::Error::from_raw_os_error(16)); // EBUSY
+-        }
+-        let i = ifaces
+-            .get_mut(iface)
+-            .ok_or_else(|| io::Error::other("ENODEV"))?;
+-        // Without its tuner, mac80211 says yes and stays where it was.
+-        if *self.tuner.lock().unwrap() {
+-            i.freq = Some(freq);
++    fn supplicant_has(&self, iface: &str) -> Option<bool> {
++        let mut looks = self.supplicant.lock().unwrap();
++        let left = looks.as_mut()?;
++        if *left == 0 {
++            return Some(false);
+         }
+-        if iface == MONITOR && std::mem::take(&mut *self.later_supplicant.lock().unwrap()) {
+-            let station = ifaces.get_mut(STATION).unwrap();
+-            (station.kind, station.freq) = ("managed".into(), None);
+-            *self.tuner.lock().unwrap() = false;
++        *left -= 1;
++        if *left == 0 {
++            self.ifaces.lock().unwrap().get_mut(iface).unwrap().kind = "managed".into();
+         }
+-        Ok(())
++        Some(true)
++    }
++    fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
++        self.call(format!("freq {iface} {freq}"));
++        self.tune(iface, freq)
+     }
+     fn set_freq_80(&self, iface: &str, freq: u32) -> io::Result<()> {
+         self.call(format!("freq80 {iface} {freq}"));
+         if self.narrow {
+             return Err(io::Error::from_raw_os_error(22)); // EINVAL
+         }
+-        Ok(())
++        self.tune(iface, freq)
+     }
+     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()> {
+         self.call(format!("join {iface} {freq}"));
+@@ -1090,7 +1113,7 @@ async fn active_monitor_mode() {
+     let calls = fx.ops.calls();
+     assert!(calls.contains(&"congestion awdl0 bbr".into()), "{calls:?}");
+     assert_eq!(
+-        calls[..10],
++        calls[..9],
+         [
+             format!("managed {STATION} false"),
+             format!("down {STATION}"),
+@@ -1099,8 +1122,8 @@ async fn active_monitor_mode() {
+             format!("add phy0 {MONITOR} active-monitor"),
+             format!("mac {MONITOR} {STATION_MAC}"),
+             format!("up {MONITOR}"),
+-            format!("freq {STATION} 5745"),
+-            format!("freq {MONITOR} 5745"),
++            // Straight to 80 MHz.
++            format!("freq80 {STATION} 5745"),
+             format!("freq80 {MONITOR} 5745"),
+         ]
+     );
+@@ -1254,8 +1277,15 @@ async fn an_active_monitor_stays_20_mhz_wide_where_it_has_to() {
+     backend.up().await.unwrap();
+     assert_eq!(fx.awdl().wide_rate, None);
+     let calls = fx.ops.calls();
+-    let tried = calls.iter().position(|c| c.starts_with("freq80")).unwrap();
+-    assert_eq!(calls[tried + 1], format!("freq {MONITOR} 5745"));
++    let tried = calls.iter().rposition(|c| c.starts_with("freq80")).unwrap();
++    assert_eq!(
++        calls[tried + 1..tried + 3],
++        [
++            format!("freq {STATION} 5745"),
++            format!("freq {MONITOR} 5745"),
++        ]
++    );
++    assert_eq!(fx.monitor_freq(), Some(5745));
+     backend.down().await.unwrap();
+ 
+     // radio.toml turns it, and A-MSDUs, off.
+@@ -1328,14 +1358,43 @@ async fn an_active_monitor_outlasts_a_late_supplicant() {
+             format!("type {STATION} monitor"),
+             format!("up {STATION}"),
+             format!("up {MONITOR}"),
+-            format!("freq {STATION} 5745"),
+-            format!("freq {MONITOR} 5745"),
++            format!("freq80 {STATION} 5745"),
++            format!("freq80 {MONITOR} 5745"),
+         ]
+     );
+     assert_eq!(fx.monitor_freq(), Some(5745), "really tuned");
+     backend.down().await.unwrap();
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn an_active_monitor_waits_for_the_supplicant_it_can_ask() {
++    let fx = Fx::with(|o| {
++        mt7612u(o);
++        *o.supplicant.lock().unwrap() = Some(4);
++    });
++    let mut backend = fx.backend();
++    backend.up().await.unwrap();
++    // It has let go before the station became a monitor, so nothing is done
++    // twice.
++    let calls = fx.ops.calls();
++    let count = |call: &str| calls.iter().filter(|c| *c == call).count();
++    assert_eq!(count(&format!("type {STATION} monitor")), 1, "{calls:?}");
++    assert_eq!(count(&format!("freq80 {MONITOR} 5745")), 1, "{calls:?}");
++    assert_eq!(count(&format!("down {MONITOR}")), 0, "{calls:?}");
++    assert_eq!(fx.monitor_freq(), Some(5745), "really tuned");
++    backend.down().await.unwrap();
++
++    // One that never lets go holds nothing up.
++    let fx = Fx::with(|o| {
++        mt7612u(o);
++        *o.supplicant.lock().unwrap() = Some(1000);
++    });
++    let mut backend = fx.backend();
++    backend.up().await.unwrap();
++    assert_eq!(fx.monitor_freq(), Some(5745));
++    backend.down().await.unwrap();
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn an_active_monitor_outlasts_a_supplicant_later_than_its_channel() {
+     let fx = Fx::with(|o| {
+@@ -1370,6 +1429,32 @@ async fn exclusive_mode_sets_the_regulatory_domain_and_restores_it() {
+     assert_eq!(fx.ops.regdom().as_deref(), Some("00"));
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn an_overlap_of_two_countries_is_taken_as_it_is() {
++    async fn up(change: fn(&mut FakeOps)) -> Vec<String> {
++        let fx = Fx::with(|o| {
++            intel(o);
++            change(o);
++        });
++        let mut settings = fx.settings();
++        settings.country = Some("TW".into());
++        settings.channels = Some(vec![44, 6]);
++        let mut backend = fx.backend_with(settings);
++        let started = std::time::Instant::now();
++        backend.up().await.unwrap();
++        assert!(started.elapsed() < Duration::from_secs(4), "waited for TW");
++        assert_eq!(fx.awdl().radio.channel.0, 44);
++        backend.down().await.unwrap();
++        fx.ops.calls()
++    }
++    // The AP's DE and the TW asked for.
++    let calls = up(|o| o.regdom_overlaps = true).await;
++    assert!(calls.contains(&"regdom TW".to_string()), "{calls:?}");
++    // From an earlier session: the kernel wouldn't listen, nor take a 98.
++    let calls = up(|o| *o.regdom.lock().unwrap() = "98".into()).await;
++    assert!(!calls.iter().any(|c| c.starts_with("regdom")), "{calls:?}");
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn exclusive_mode_keeps_the_aps_country() {
+     // DE from the AP, which the kernel forgets with the station, and no

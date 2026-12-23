@@ -10,6 +10,9 @@ namespace app {
 
 class Application {
 public:
+    // run()'s answer after an update: main() starts the new version.
+    static constexpr int kRestart = 100;
+
     int run();
 };
 

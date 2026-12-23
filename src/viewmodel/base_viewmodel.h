@@ -56,8 +56,8 @@ public:
     void clear_selection();
     lv_subject_t* selection_subject();
 
-    int selected_device() const;
-    void set_selected_device(int index);
+    const std::string& selected_device() const;
+    void set_selected_device(const std::string& fingerprint);
 
     void request_quit();
 

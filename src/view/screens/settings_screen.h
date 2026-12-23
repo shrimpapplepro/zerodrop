@@ -26,8 +26,9 @@ private:
         AutoAccept,
         Destination,
         DarkMode,
+        UpdateCheck,
         Adapter,
-        About,
+        About, // Enter looks for a newer version
         Count,
     };
 
@@ -39,6 +40,7 @@ private:
     void commit_edit();
     void stop_editing();
     std::string value_of(Row row);
+    std::string about() const;
     static bool editable(Row row);
     static void changed_cb(lv_observer_t* observer, lv_subject_t* subject);
 

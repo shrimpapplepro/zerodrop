@@ -71,18 +71,17 @@ TransferOverlay::TransferOverlay(viewmodel::BaseViewModel& view_model, app::Asse
     lv_obj_set_style_text_font(hint_, load(assets, "inter-semibold.ttf", 12, &lv_font_montserrat_12), 0);
     lv_obj_align(hint_, LV_ALIGN_BOTTOM_LEFT, 0, 0);
 
-    service_observer_ =
-        lv_subject_add_observer_obj(net::Service::instance().revision_subject(), changed_cb, root_, this);
-    theme_observer_ = lv_subject_add_observer_obj(view_model_.dark_mode_subject(), changed_cb, root_, this);
+    auto& service = net::Service::instance();
+    lv_subject_add_observer_obj(service.revision_subject(), changed_cb, root_, this);
+    lv_subject_add_observer_obj(service.progress_subject(), progress_cb, root_, this);
+    lv_subject_add_observer_obj(view_model_.dark_mode_subject(), changed_cb, root_, this);
     platform::set_modal_key_handler(key_handler, this);
     render();
 }
 
 TransferOverlay::~TransferOverlay() {
     platform::set_modal_key_handler(nullptr, nullptr);
-    if (auto_close_) {
-        lv_timer_delete(auto_close_);
-    }
+    stop_auto_close();
     if (root_ && lv_obj_is_valid(root_)) {
         lv_obj_delete(root_); // also removes the observers bound to it
     }
@@ -96,6 +95,23 @@ void TransferOverlay::changed_cb(lv_observer_t* observer, lv_subject_t* subject)
     }
 }
 
+// Several times a second during a transfer: only the numbers and the bar.
+void TransferOverlay::progress_cb(lv_observer_t* observer, lv_subject_t* subject) {
+    LV_UNUSED(subject);
+    auto* self = static_cast<TransferOverlay*>(lv_observer_get_user_data(observer));
+    const auto& transfer = net::Service::instance().state().transfer;
+    if (self && transfer && self->mode_ == Mode::Progress) {
+        self->render_progress(*transfer);
+    }
+}
+
+void TransferOverlay::stop_auto_close() {
+    if (auto_close_) {
+        lv_timer_delete(auto_close_);
+        auto_close_ = nullptr;
+    }
+}
+
 void TransferOverlay::auto_close_cb(lv_timer_t* timer) {
     auto* self = static_cast<TransferOverlay*>(lv_timer_get_user_data(timer));
     self->auto_close_ = nullptr; // one-shot: LVGL deletes it after this call
@@ -106,16 +122,9 @@ void TransferOverlay::render() {
     const auto& state = net::Service::instance().state();
     const auto colors = view::palette(view_model_.is_dark_mode());
 
-    lv_obj_set_style_bg_color(card_, colors.surface, 0);
-    lv_obj_set_style_border_color(card_, colors.border, 0);
-    lv_obj_set_style_text_color(title_, colors.text, 0);
-    lv_obj_set_style_text_color(body_, colors.text, 0);
-    lv_obj_set_style_text_color(hint_, colors.primary, 0);
-    lv_obj_set_style_bg_color(bar_, colors.button, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(bar_, colors.primary, LV_PART_INDICATOR);
-    lv_obj_add_flag(bar_, LV_OBJ_FLAG_HIDDEN);
-
+    const auto before = mode_;
     const net::Transfer* transfer = state.transfer ? &*state.transfer : nullptr;
+    const bool sending = transfer && transfer->direction == net::Transfer::Direction::Send;
     if (state.request) {
         mode_ = Mode::Request;
     } else if (transfer && transfer->phase != net::Transfer::Phase::Done) {
@@ -128,86 +137,110 @@ void TransferOverlay::render() {
         mode_ = Mode::Hidden;
     }
 
+    // Only a success closes by itself. The timer of an earlier one must not
+    // close a failure that came right after it.
+    if (mode_ != Mode::Result || !transfer->ok) {
+        stop_auto_close();
+    }
+    view::set_visible_if_changed(root_, mode_ != Mode::Hidden);
     if (mode_ == Mode::Hidden) {
-        lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
         return;
     }
-    lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
-
-    if (mode_ == Mode::Request) {
-        const auto& request = *state.request;
-        lv_label_set_text(icon_, request.link ? view::ICON_LINK : view::ICON_DOWNLOAD);
-        lv_obj_set_style_text_color(icon_, colors.primary, 0);
-        lv_label_set_text_fmt(title_, "%s wants to send", request.alias.c_str());
-        std::string body = std::to_string(request.count) + (request.link ? " link" : " file") +
-                           (request.count == 1 ? "" : "s");
-        if (request.total > 0) {
-            body += "  ·  " + view::format_bytes(request.total);
-        }
-        for (std::size_t i = 0; i < request.files.size() && i < 2; ++i) {
-            body += "\n" + request.files[i].name;
-        }
-        if (request.files.size() > 2) {
-            body += "  +" + std::to_string(request.count - 2) + " more";
-        }
-        lv_label_set_text(body_, body.c_str());
-        lv_label_set_text(hint_, "OK Accept          ESC Decline");
-        return;
+    const bool own_doing = mode_ == Mode::Progress && sending;
+    if ((before == Mode::Hidden && !own_doing) || (mode_ == Mode::Request && before != Mode::Request)) {
+        grace_.start();
     }
 
-    if (mode_ == Mode::Progress) {
-        const bool sending = transfer->direction == net::Transfer::Direction::Send;
-        lv_label_set_text(icon_, sending ? view::ICON_PAPER_PLANE : view::ICON_DOWNLOAD);
-        lv_obj_set_style_text_color(icon_, colors.primary, 0);
-        std::string body;
-        if (transfer->phase == net::Transfer::Phase::Waiting) {
-            lv_label_set_text_fmt(title_, "Waiting for %s", transfer->alias.c_str());
-            body = "Accept the request on " + transfer->alias + ".";
-        } else {
-            lv_label_set_text_fmt(title_, "%s %s", sending ? "Sending to" : "Receiving from", transfer->alias.c_str());
-            body = view::format_bytes(transfer->done) + " of " + view::format_bytes(transfer->total);
-            if (transfer->stalled) {
-                body += "\nStalled: no data for 15 s. " + transfer->alias +
-                        " may be out of range.";
-            } else if (transfer->speed > 0) {
-                body += "  ·  " + view::format_bytes(transfer->speed) + "/s";
+    lv_obj_set_style_bg_color(card_, colors.surface, 0);
+    lv_obj_set_style_border_color(card_, colors.border, 0);
+    lv_obj_set_style_bg_color(bar_, colors.button, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar_, colors.primary, LV_PART_INDICATOR);
+    view::set_text_color_if_changed(title_, colors.text);
+    view::set_text_color_if_changed(body_, colors.text);
+    view::set_text_color_if_changed(hint_, colors.primary);
+
+    const char* icon = view::ICON_LINK;
+    lv_color_t icon_color = colors.primary;
+    std::string title;
+    std::string body;
+    const char* hint = "OK Close";
+    switch (mode_) {
+        case Mode::Request: {
+            const auto& request = *state.request;
+            icon = request.link ? view::ICON_LINK : view::ICON_DOWNLOAD;
+            title = request.alias + " wants to send";
+            body = std::to_string(request.count) + (request.link ? " link" : " file") + (request.count == 1 ? "" : "s");
+            if (request.total > 0) {
+                body += "  ·  " + view::format_bytes(request.total);
             }
-            lv_obj_remove_flag(bar_, LV_OBJ_FLAG_HIDDEN);
-            const auto permille =
-                transfer->total ? static_cast<int32_t>(transfer->done * 1000 / transfer->total) : 0;
-            lv_bar_set_value(bar_, permille, LV_ANIM_OFF);
+            for (std::size_t i = 0; i < request.files.size() && i < 2; ++i) {
+                body += "\n" + request.files[i].name;
+            }
+            if (request.files.size() > 2) {
+                body += "  +" + std::to_string(request.count - 2) + " more";
+            }
+            hint = "OK Accept          ESC Decline";
+            break;
         }
-        lv_label_set_text(body_, body.c_str());
-        lv_label_set_text(hint_, "ESC Cancel");
-        return;
+        case Mode::Progress:
+            icon = sending ? view::ICON_PAPER_PLANE : view::ICON_DOWNLOAD;
+            title = (transfer->phase == net::Transfer::Phase::Waiting ? "Waiting for "
+                     : sending                                        ? "Sending to "
+                                                                      : "Receiving from ") +
+                    transfer->alias;
+            hint = "ESC Cancel";
+            break;
+        case Mode::Result:
+            icon = transfer->ok ? view::ICON_CHECK_CIRCLE : view::ICON_X_CIRCLE;
+            icon_color = transfer->ok ? colors.primary : colors.error;
+            title = !transfer->ok ? "Not completed" : sending ? "Sent" : "Received";
+            body = transfer->result;
+            if (!sending && transfer->ok && !state.destination.empty()) {
+                body += "\nSaved to " + state.destination;
+            }
+            if (transfer->ok && !auto_close_) {
+                auto_close_ = lv_timer_create(auto_close_cb, kAutoCloseMs, this);
+                lv_timer_set_repeat_count(auto_close_, 1);
+            }
+            break;
+        case Mode::Message:
+            title = "Link from " + state.popup->from;
+            body = state.popup->text;
+            hint = "OK Close     (kept in Receive)";
+            break;
+        case Mode::Hidden:
+            break;
     }
-
-    if (mode_ == Mode::Result) {
-        lv_label_set_text(icon_, transfer->ok ? view::ICON_CHECK_CIRCLE : view::ICON_X_CIRCLE);
-        lv_obj_set_style_text_color(icon_, transfer->ok ? colors.primary : colors.error, 0);
-        const bool sending = transfer->direction == net::Transfer::Direction::Send;
-        lv_label_set_text(title_, transfer->ok ? (sending ? "Sent" : "Received")
-                                               : "Not completed");
-        std::string body = transfer->result;
-        if (!sending && transfer->ok && !state.destination.empty()) {
-            body += "\nSaved to " + state.destination;
-        }
-        lv_label_set_text(body_, body.c_str());
-        lv_label_set_text(hint_, "OK Close");
-        if (transfer->ok && !auto_close_) {
-            auto_close_ = lv_timer_create(auto_close_cb, kAutoCloseMs, this);
-            lv_timer_set_repeat_count(auto_close_, 1);
-        }
-        return;
+    view::set_label_text_if_changed(icon_, icon);
+    view::set_text_color_if_changed(icon_, icon_color);
+    view::set_label_text_if_changed(title_, title.c_str());
+    view::set_label_text_if_changed(hint_, hint);
+    if (mode_ == Mode::Progress) {
+        render_progress(*transfer);
+    } else {
+        view::set_label_text_if_changed(body_, body.c_str());
+        view::set_visible_if_changed(bar_, false);
     }
+}
 
-    // A received link.
-    const auto& message = *state.popup;
-    lv_label_set_text(icon_, view::ICON_LINK);
-    lv_obj_set_style_text_color(icon_, colors.primary, 0);
-    lv_label_set_text_fmt(title_, "Link from %s", message.from.c_str());
-    lv_label_set_text(body_, message.text.c_str());
-    lv_label_set_text(hint_, "OK Close     (kept in Receive)");
+void TransferOverlay::render_progress(const net::Transfer& transfer) {
+    std::string body;
+    const bool waiting = transfer.phase == net::Transfer::Phase::Waiting;
+    if (waiting) {
+        body = "Accept the request on " + transfer.alias + ".";
+    } else {
+        body = view::format_bytes(transfer.done) + " of " + view::format_bytes(transfer.total);
+        if (transfer.stalled) {
+            body += "\nStalled: no data for 15 s. " + transfer.alias + " may be out of range.";
+        } else if (transfer.speed > 0) {
+            body += "  ·  " + view::format_bytes(transfer.speed) + "/s";
+        }
+        // Does nothing if the bar is already there.
+        lv_bar_set_value(bar_, transfer.total ? static_cast<int32_t>(transfer.done * 1000 / transfer.total) : 0,
+                         LV_ANIM_OFF);
+    }
+    view::set_label_text_if_changed(body_, body.c_str());
+    view::set_visible_if_changed(bar_, !waiting);
 }
 
 bool TransferOverlay::key_handler(uint32_t key, void* user_data) {
@@ -217,16 +250,26 @@ bool TransferOverlay::key_handler(uint32_t key, void* user_data) {
 
 bool TransferOverlay::on_key(uint32_t key) {
     auto& service = net::Service::instance();
+    if (mode_ == Mode::Hidden) {
+        return false;
+    }
+    if (grace_.swallows()) {
+        return true;
+    }
     switch (mode_) {
         case Mode::Hidden:
-            return false;
-        case Mode::Request:
-            if (key == LV_KEY_ENTER || key == 'y' || key == 'Y') {
+            break;
+        case Mode::Request: {
+            const bool typing = platform::taking_text(); // then y and n are part of a text
+            if (key == LV_KEY_ENTER || (!typing && (key == 'y' || key == 'Y'))) {
                 service.answer(true);
-            } else if (key == LV_KEY_ESC || key == 'n' || key == 'N') {
+            } else if (key == LV_KEY_ESC || (!typing && (key == 'n' || key == 'N'))) {
                 service.answer(false);
+            } else {
+                grace_.start(); // still typing: not even an Enter right after this
             }
             return true;
+        }
         case Mode::Progress:
             if (key == LV_KEY_ESC) {
                 service.cancel();
@@ -234,10 +277,6 @@ bool TransferOverlay::on_key(uint32_t key) {
             return true;
         case Mode::Result:
             if (key == LV_KEY_ENTER || key == LV_KEY_ESC) {
-                if (auto_close_) {
-                    lv_timer_delete(auto_close_);
-                    auto_close_ = nullptr;
-                }
                 service.dismiss_transfer();
             }
             return true;

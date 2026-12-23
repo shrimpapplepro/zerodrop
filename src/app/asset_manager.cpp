@@ -41,13 +41,67 @@ std::filesystem::path weakly_canonical_path(const std::filesystem::path& path) {
     return ec ? path.lexically_normal() : canonical;
 }
 
+// Inter has no Chinese, Japanese or Korean, and people's names and files do.
+// The CP0 image ships Noto (fonts-noto-cjk).
+std::filesystem::path cjk_font_path(bool heavy) {
+    const char* const candidates[] = {
+        heavy ? "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"
+              : "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc", // the macOS simulator
+    };
+    for (const char* candidate : candidates) {
+        if (path_exists(candidate)) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+bool is_cjk(uint32_t letter) {
+    return (letter >= 0x1100 && letter <= 0x11FF) ||   // Hangul Jamo
+           (letter >= 0x2E80 && letter <= 0xD7FF) ||   // radicals, kana, ideographs, Hangul
+           (letter >= 0xF900 && letter <= 0xFAFF) ||   // compatibility ideographs
+           (letter >= 0xFE30 && letter <= 0xFE4F) ||   // vertical punctuation
+           (letter >= 0xFF00 && letter <= 0xFFEF) ||   // full-width forms
+           (letter >= 0x20000 && letter <= 0x3FFFF);
+}
+
 } // namespace
 
 struct AssetManager::LoadedFont {
-    std::filesystem::path path;
-    uint32_t size;
-    lv_font_t* font;
+    std::string file_name;
+    uint32_t size{0};
+    lv_font_t* font{nullptr};
+    // Stands behind `font` until a CJK character is drawn, then puts the real
+    // one behind itself. Nobody else pays for opening an 18 MB file.
+    lv_font_t placeholder{};
+    lv_font_t* cjk{nullptr};
+    bool tried{false};
 };
+
+bool AssetManager::load_cjk(const lv_font_t* placeholder, lv_font_glyph_dsc_t*, uint32_t letter, uint32_t) {
+#if LV_USE_FREETYPE
+    auto* self = static_cast<LoadedFont*>(placeholder->user_data);
+    if (!self->tried && is_cjk(letter)) {
+        self->tried = true;
+        const auto path = cjk_font_path(self->file_name.find("semibold") != std::string::npos);
+        if (!path.empty()) {
+            self->cjk = lv_freetype_font_create(path.string().c_str(), LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
+                                                self->size, LV_FREETYPE_FONT_STYLE_NORMAL);
+        }
+        if (self->cjk) {
+            self->placeholder.fallback = self->cjk;
+            LOG_INFO("loaded {} ({}) for {}", path.string(), self->size, self->file_name);
+        }
+    }
+#else
+    LV_UNUSED(placeholder);
+    LV_UNUSED(letter);
+#endif
+    return false; // LVGL goes on to the fallback, which may just have been set
+}
 
 AssetManager::AssetManager(std::string app_name, std::filesystem::path cmake_assets_root) {
     add_root_if_valid(std::move(cmake_assets_root));
@@ -59,9 +113,10 @@ AssetManager::AssetManager(std::string app_name, std::filesystem::path cmake_ass
 AssetManager::~AssetManager() {
 #if LV_USE_FREETYPE
     for (auto& loaded_font : loaded_fonts_) {
-        if (loaded_font && loaded_font->font) {
-            lv_freetype_font_delete(loaded_font->font);
+        if (loaded_font->cjk) {
+            lv_freetype_font_delete(loaded_font->cjk);
         }
+        lv_freetype_font_delete(loaded_font->font);
     }
 
 #endif
@@ -100,19 +155,17 @@ std::filesystem::path AssetManager::resolve_font(const std::filesystem::path& fi
 
 lv_font_t* AssetManager::load_font(const std::filesystem::path& file_name, uint32_t size) {
 #if LV_USE_FREETYPE
-    auto path = resolve_font(file_name);
+    const auto name = file_name.string();
+    for (const auto& loaded : loaded_fonts_) {
+        if (loaded->size == size && loaded->file_name == name) {
+            return loaded->font;
+        }
+    }
+    const auto path = resolve_font(file_name);
     if (path.empty()) {
-        LOG_WARN("font asset not found: {}", file_name.string());
+        LOG_WARN("font asset not found: {}", name);
         return nullptr;
     }
-
-    auto existing = std::find_if(loaded_fonts_.begin(), loaded_fonts_.end(), [&](const auto& loaded_font) {
-        return loaded_font && loaded_font->path == path && loaded_font->size == size;
-    });
-    if (existing != loaded_fonts_.end()) {
-        return (*existing)->font;
-    }
-
     lv_font_t* font = lv_freetype_font_create(path.string().c_str(),
                                               LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
                                               size,
@@ -122,7 +175,18 @@ lv_font_t* AssetManager::load_font(const std::filesystem::path& file_name, uint3
         return nullptr;
     }
 
-    loaded_fonts_.push_back(std::make_unique<LoadedFont>(LoadedFont{path, size, font}));
+    loaded_fonts_.push_back(std::make_unique<LoadedFont>());
+    auto& loaded = *loaded_fonts_.back();
+    loaded.file_name = name;
+    loaded.size = size;
+    loaded.font = font;
+    if (name.rfind("Phosphor", 0) != 0) { // the icons
+        loaded.placeholder.get_glyph_dsc = load_cjk;
+        loaded.placeholder.line_height = font->line_height;
+        loaded.placeholder.base_line = font->base_line;
+        loaded.placeholder.user_data = &loaded;
+        font->fallback = &loaded.placeholder;
+    }
     LOG_INFO("loaded freetype font: {} ({})", path.string(), size);
     return font;
 #else

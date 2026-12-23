@@ -25,7 +25,7 @@ use crate::radio::Link;
 const PORT: u16 = 8771;
 /// How long a request waits for an answer. Longer than the protocol's usual
 /// 15 s, since the device may be in a pocket; senders wait about 45 s.
-const ASK_TIMEOUT: Duration = Duration::from_secs(35);
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(35);
 const STAGING_PREFIX: &str = ".owly-staging-";
 
 pub struct Receiving {

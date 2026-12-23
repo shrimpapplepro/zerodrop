@@ -32,6 +32,12 @@ inline void set_single_line(lv_obj_t* label, const lv_font_t* font, int32_t widt
     lv_obj_set_size(label, width, lv_font_get_line_height(font));
 }
 
+inline void set_text_color_if_changed(lv_obj_t* obj, lv_color_t color) {
+    if (!lv_color_eq(lv_obj_get_style_text_color(obj, LV_PART_MAIN), color)) {
+        lv_obj_set_style_text_color(obj, color, 0);
+    }
+}
+
 inline void set_visible_if_changed(lv_obj_t* obj, bool visible) {
     if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) != visible) {
         return;

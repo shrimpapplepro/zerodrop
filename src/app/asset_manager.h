@@ -38,6 +38,8 @@ private:
     struct LoadedFont;
 
     void add_root_if_valid(std::filesystem::path path);
+    static bool load_cjk(const lv_font_t* placeholder, lv_font_glyph_dsc_t* glyph, uint32_t letter,
+                         uint32_t next_letter);
 
     std::vector<std::filesystem::path> roots_;
     std::vector<std::unique_ptr<LoadedFont>> loaded_fonts_;

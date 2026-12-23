@@ -72,12 +72,12 @@ void BaseModel::set_target(std::string fingerprint, std::string alias) {
     target_alias_ = std::move(alias);
 }
 
-int BaseModel::selected_device() const {
+const std::string& BaseModel::selected_device() const {
     return selected_device_;
 }
 
-void BaseModel::set_selected_device(int index) {
-    selected_device_ = index < 0 ? 0 : index;
+void BaseModel::set_selected_device(std::string fingerprint) {
+    selected_device_ = std::move(fingerprint);
 }
 
 } // namespace model

@@ -28,8 +28,9 @@ package.
 
 ## Status
 
-0.4.0, early. On a CardputerZero, sending to and receiving from a real iPhone
-both work. iPads and Macs use the same AirDrop, but haven't been tried yet.
+0.5.0, early. On a CardputerZero, sending and receiving work with a real iPhone
+and with a Mac on macOS 27. iPads use the same AirDrop, but haven't been tried
+yet.
 
 ### Speed
 
@@ -42,7 +43,9 @@ With an MT7612U adapter and the iPhone right next to it, a 300 MB file takes:
 
 That is close to what the SD card manages in a CardputerZero: it reads about
 23 MB/s and writes 14 to 16. Further away it is slower; that has not been
-measured. Other adapters keep Owly's own settings, and haven't been tried.
+measured. A Mac was slower too, in one test with another device busy on the same
+channel: 3.6 MB/s to it and 5.5 MB/s from it. Other adapters keep Owly's own
+settings, and haven't been tried.
 
 ## Installing
 
@@ -50,8 +53,8 @@ On the CardputerZero, with the package from the
 [latest release](https://github.com/shrimpapplepro/zerodrop/releases/latest):
 
 ```bash
-curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.4.0/ZeroDrop_0.4.0_m5stack1_arm64.deb
-sudo apt install ./ZeroDrop_0.4.0_m5stack1_arm64.deb
+curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.5.0/ZeroDrop_0.5.0_m5stack1_arm64.deb
+sudo apt install ./ZeroDrop_0.5.0_m5stack1_arm64.deb
 ```
 
 If it doesn't show up in the launcher, restart that:
@@ -67,7 +70,7 @@ It runs one fixed script, `kSetupScript` in
 [`src/net/radio_setup.cpp`](src/net/radio_setup.cpp), which
 
 1. downloads Owly from this repository's
-   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1zerodrop2),
+   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1zerodrop3),
    checks its SHA-256 and installs it with `apt`;
 2. writes `/etc/polkit-1/rules.d/49-zerodrop.rules`, so that your user may turn
    the AirDrop radio on (see Permissions);
@@ -81,6 +84,17 @@ What is already there is kept, including your own `radio.toml`. After an update
 of ZeroDrop that comes with a newer Owly, it offers to run the script again.
 
 If something goes wrong, `owly doctor` in a terminal says what is missing.
+
+**Updates.** When it opens, but at most once a day, ZeroDrop asks GitHub for its
+newest release and offers to install it:
+
+<img src="docs/screenshots/update.png" width="320" alt="Update ZeroDrop? It downloads the new version from GitHub and starts it">
+
+It downloads the package, compares its SHA-256 with the one GitHub lists,
+installs it with `apt` and starts again. That is `kUpdateScript` in
+[`src/net/app_update.cpp`](src/net/app_update.cpp), and it needs your sudo password
+every time. `Update check` in Settings turns the daily look off; `OK` on `About`
+looks right away.
 
 **To undo it:**
 
@@ -132,6 +146,9 @@ not to Owly. The changes:
   the processor time.
 - Start reliably when `wpa_supplicant` lets go of the adapter late. Before, the
   radio could come up on the wrong channel and see nobody.
+- Start in 3 seconds instead of 10: tune the adapter once instead of twice, ask
+  `wpa_supplicant` instead of giving it time, and don't wait for a country
+  setting that Linux won't apply.
 - Send a file while packing it, instead of packing a whole copy first.
 
 In `/etc/owly/radio.toml`, `wide_tx_rate = "off"` turns the 80 MHz channel off,
@@ -139,7 +156,7 @@ and `tx_amsdu = false` the packing. To build the package yourself (Rust 1.88 or
 newer and `dpkg-dev`, on arm64 Debian 13):
 
 ```bash
-BUILD_HOST=user@builder tools/build-owly.sh      # dist/owly_0.5.0-1zerodrop2_arm64.deb
+BUILD_HOST=user@builder tools/build-owly.sh      # dist/owly_0.5.0-1zerodrop3_arm64.deb
 ```
 
 If a newer Owly than that is installed already, setup leaves it alone.
@@ -150,8 +167,9 @@ Three tabs: `1` **Receive**, `2` **Send**, `3` **Settings**.
 
 **Receive.** While the app is open, this device shows up in the share sheet of
 Apple devices nearby. A request opens a card: `OK` accepts, `ESC` declines, and
-35 seconds without an answer declines it. Files go to `~/Downloads`; a name that
-is taken gets a number. `OK` on an entry shows its details, `DEL` clears the list.
+35 seconds without an answer declines it. Files that don't fit on the disk are
+declined at once. The rest goes to `~/Downloads`; a name that is taken gets a
+number. `OK` on an entry shows its details, `DEL` clears the list.
 
 <img src="docs/screenshots/request.png" width="320" alt="A request: Test iPhone wants to send 2 files">
 
@@ -174,8 +192,9 @@ are in range but don't show themselves.
   <img src="docs/screenshots/sending.png" width="320" alt="Sending, with progress and speed">
 </p>
 
-**Settings.** Device name, auto accept, the folder to save to, dark mode.
-Auto accept takes files from *anyone* in range; sender names can't be verified.
+**Settings.** Device name, auto accept, the folder to save to, dark mode, and
+whether to look for updates. Auto accept takes files from *anyone* in range;
+sender names can't be verified.
 
 <img src="docs/screenshots/settings.png" width="320" alt="Settings tab">
 
@@ -188,8 +207,8 @@ is the only part with network privileges. It asks polkit who may use the radio, 
 the launcher has no login session for polkit to recognise, so the rule that setup
 writes names your user, for that one action.
 
-Setup is the only thing that runs as root, and only after you confirm it. The
-password goes straight to `sudo` and is not kept.
+Setup and updates are the only things that run as root, and only after you confirm
+them. The password goes straight to `sudo` and is not kept.
 
 ## How it works
 
@@ -220,6 +239,7 @@ Raspberry Pi 4 or 5 will do), reached over SSH from any computer.
 BUILD_HOST=user@builder tools/build-deb.sh           # dist/*.deb, on arm64 Debian 13
 tools/get-owly.sh && (cd daemon && cargo test)       # on Linux
 HOST=user@builder tools/test-setup-script.sh         # the setup script, in containers
+HOST=user@builder tools/test-update-script.sh        # the update script, likewise
 
 # simulator on a Mac
 cmake --preset darwin-arm64 -DZERODROP_DAEMON_BINARY=$PWD/tools/fake-daemon.py

@@ -5,7 +5,10 @@ there is no AWDL radio. Speaks the same JSON lines (daemon/src/ipc.rs).
     ZERODROP_DAEMON=$PWD/tools/fake-daemon.py build/darwin-arm64/Debug/zerodrop
 
 FAKE picks what happens: normal (default), empty, noadapter, setup,
-unsupported, request, link, receive, fail.
+unsupported, request, link, receive, fail, cjk (names Inter can't write),
+crash (dies during the first transfer), dead (dies at every start), twice (a
+file arrives, and the next one fails right after it), late (a request 6 s
+after the start, in the middle of something else).
 """
 import json
 import os
@@ -27,6 +30,8 @@ def emit(ev, **fields):
 def transfer(start, done, total):
     cancelled.clear()
     for i in range(21):
+        if mode == "crash" and i == 7:
+            os._exit(1)
         if cancelled.is_set():
             emit(done, ok=False, alias="Test iPhone", text="Cancelled")
             return
@@ -44,6 +49,14 @@ def browse():
         emit("devices", list=[], hidden=2)
         return
     time.sleep(0.5)
+    if mode == "cjk":
+        emit("devices", hidden=0, list=[
+            {"fp": "王小明的 iPhone|iPhone18,2", "alias": "王小明的 iPhone", "model": "iPhone", "type": "mobile"},
+            {"fp": "さくらのiPad|", "alias": "さくらのiPad", "model": "", "type": "unknown"},
+            {"fp": "Điện thoại của Hà|", "alias": "Điện thoại của Hà", "model": "", "type": "mobile"},
+            {"fp": "서연의 MacBook|", "alias": "서연의 MacBook", "model": "", "type": "laptop"},
+        ])
+        return
     emit("devices", hidden=1, list=[
         {"fp": "Test iPhone|iPhone18,2", "alias": "Test iPhone", "model": "iPhone", "type": "mobile"},
         {"fp": "Test iPad|iPad16,3", "alias": "Test iPad", "model": "iPad", "type": "mobile"},
@@ -51,7 +64,9 @@ def browse():
     ])
 
 
-emit("ready", alias="Test Zero", dest="/home/test/Downloads", auto_accept=False)
+if mode == "dead":
+    sys.exit(1)
+emit("ready", alias="Test Zero", dest="/home/test/Downloads", auto_accept="--auto-accept" in sys.argv)
 emit("radio", state="starting")
 if mode == "noadapter":
     emit("radio", state="down", kind="no_adapter", text="Plug in the USB Wi-Fi adapter.")
@@ -62,6 +77,16 @@ elif mode == "setup":
 else:
     emit("radio", state="up", driver="mt76x2u", channel=149)
 files = [{"name": "IMG_0042.HEIC", "size": 3_400_000}, {"name": "IMG_0043.MOV", "size": 41_000_000}]
+if mode == "cjk":
+    files = [{"name": "台北101夜景.HEIC", "size": 3_400_000}, {"name": "鎌倉の海.MOV", "size": 41_000_000}]
+    emit("request", alias="王小明的 iPhone", model="iPhone18,2", count=2, total=44_400_000, link=False, files=files)
+if mode == "late":
+    threading.Timer(6, emit, ["request"], {"alias": "Test iPhone", "model": "iPhone18,2", "count": 2, "total": 44_400_000,
+                                           "link": False, "files": files}).start()
+if mode == "twice":
+    emit("recv_done", ok=True, alias="Test iPhone", text="1 file, 3.4 MB from Test iPhone", files=1, paths=["/tmp/IMG_0042.HEIC"])
+    time.sleep(1.5)
+    emit("recv_done", ok=False, alias="Test iPhone", text="The other device stopped.")
 if mode in ("request", "receive"):
     emit("request", alias="Test iPhone", model="iPhone18,2", count=2, total=44_400_000, link=False, files=files)
 if mode == "link":

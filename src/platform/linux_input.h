@@ -36,6 +36,7 @@ void set_esc_listener(EscListener listener);
 // screen key handler turns it off, so a screen that takes text must switch it
 // on after install_key_handler() and back off when it stops taking text.
 void set_text_input_mode(bool enabled);
+bool taking_text();
 
 // Screen-level key hook. Every key the input layer decodes arrives here, and
 // the active screen is the only thing that acts on it -- the bottom bar names

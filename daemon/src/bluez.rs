@@ -1,5 +1,6 @@
 //! Copied from Owly (https://github.com/t4t5/owly, crates/owly-cli/src/bluez.rs
-//! at b611c30), Copyright (c) 2026 T4T5, MIT license; only the D-Bus object path differs.
+//! at b611c30), Copyright (c) 2026 T4T5, MIT license; the D-Bus object path
+//! differs, and `Registration::withdraw` is ours.
 //!
 //! The AirDrop BLE advertisement over BlueZ's LE advertising API
 //! (BLE-1–3, BLE-5), for `owly-airdrop`'s sender.
@@ -213,6 +214,17 @@ impl Link {
 
 /// Unregisters the advert when dropped.
 pub struct Registration(Option<Link>);
+
+impl Registration {
+    /// Like dropping it, but done once this returns. At the end of the program
+    /// a drop comes too late: the runtime no longer starts what it spawns, and
+    /// Bluetooth stays on.
+    pub async fn withdraw(mut self) {
+        if let Some(link) = self.0.take() {
+            link.unregister().await;
+        }
+    }
+}
 
 impl Drop for Registration {
     fn drop(&mut self) {

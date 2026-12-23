@@ -33,6 +33,11 @@ namespace {
 // shorter than this pass unnoticed; a device that walked away does not.
 constexpr int64_t kStallAfterMs = 15000;
 
+// A daemon that dies is started again. One that keeps dying soon after its
+// start is left alone, until the user refreshes.
+constexpr int64_t kRanWellMs = 60000;
+constexpr int kMaxCrashes = 3;
+
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -99,6 +104,8 @@ bool load_service_settings(const std::string& path, ServiceOptions& options) {
             options.destination = value;
         } else if (key == "auto_accept") {
             options.auto_accept = value == "yes" || value == "true" || value == "1";
+        } else if (key == "update_check") {
+            options.update_check = !(value == "no" || value == "false" || value == "0");
         }
     }
     return true;
@@ -116,7 +123,8 @@ bool save_service_settings(const std::string& path, const ServiceOptions& option
         output << "# ZeroDrop settings, written by the app.\n"
                << "alias=" << options.alias << "\n"
                << "destination=" << options.destination << "\n"
-               << "auto_accept=" << (options.auto_accept ? "yes" : "no") << "\n";
+               << "auto_accept=" << (options.auto_accept ? "yes" : "no") << "\n"
+               << "update_check=" << (options.update_check ? "yes" : "no") << "\n";
         output.flush();
         if (!output) {
             return false;
@@ -138,6 +146,7 @@ Service& Service::instance() {
 
 Service::Service() {
     lv_subject_init_int(&revision_, 0);
+    lv_subject_init_int(&progress_, 0);
 }
 
 Service::~Service() {
@@ -149,20 +158,35 @@ void Service::start(const ServiceOptions& options) {
         return;
     }
     options_ = options;
-    state_ = ServiceState{};
+    ServiceState fresh;
+    // What the user has received, or is just reading, outlasts the daemon.
+    fresh.inbox = std::move(state_.inbox);
+    fresh.popup = std::move(state_.popup);
+    if (state_.transfer && state_.transfer->phase == Transfer::Phase::Done) {
+        fresh.transfer = std::move(state_.transfer);
+    }
+    state_ = std::move(fresh);
     changed();
 
     // A dead daemon must not kill the GUI: writing to its closed stdin would
     // otherwise raise SIGPIPE and end this process too.
     std::signal(SIGPIPE, SIG_IGN);
 
-    int to_child[2];
-    int from_child[2];
+    // Closed in every child but the daemon, which gets its two ends below:
+    // whoever else held one would keep the daemon from noticing we're gone.
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
     if (pipe(to_child) != 0 || pipe(from_child) != 0) {
         state_.status = ServiceState::Status::Failed;
         state_.status_text = std::string("pipe: ") + std::strerror(errno);
+        for (const int fd : {to_child[0], to_child[1]}) {
+            if (fd >= 0) ::close(fd);
+        }
         changed();
         return;
+    }
+    for (const int fd : {to_child[0], to_child[1], from_child[0], from_child[1]}) {
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
     }
 
     std::vector<std::string> args = {options.daemon_path};
@@ -190,8 +214,6 @@ void Service::start(const ServiceOptions& options) {
                                      options.log_path.empty() ? "/dev/null" : options.log_path.c_str(),
                                      O_WRONLY | O_CREAT | O_TRUNC,
                                      0644);
-    posix_spawn_file_actions_addclose(&actions, to_child[1]);
-    posix_spawn_file_actions_addclose(&actions, from_child[0]);
 
     pid_t pid = -1;
     const int rc = posix_spawn(&pid, options.daemon_path.c_str(), &actions, nullptr, argv.data(), environ);
@@ -210,8 +232,7 @@ void Service::start(const ServiceOptions& options) {
     }
 
     LOG_INFO("started zerodrop-daemon pid {} ({})", pid, options.daemon_path);
-    fcntl(to_child[1], F_SETFD, FD_CLOEXEC);
-    fcntl(from_child[0], F_SETFD, FD_CLOEXEC);
+    started_ms_ = now_ms();
     pid_ = pid;
     stdin_fd_ = to_child[1];
     stopping_ = false;
@@ -244,37 +265,48 @@ void Service::start(const ServiceOptions& options) {
 }
 
 void Service::stop() {
-    if (pid_ <= 0) {
-        return;
+    if (restart_timer_) {
+        lv_timer_delete(restart_timer_);
+        restart_timer_ = nullptr;
     }
-    stopping_ = true;
-    write_command(R"({"cmd":"quit"})");
+    if (pid_ > 0) {
+        stopping_ = true;
+        write_command(R"({"cmd":"quit"})");
+        close_daemon();
+    }
+    platform::remove_wake_handler(this);
+    if (poll_timer_) {
+        lv_timer_delete(poll_timer_);
+        poll_timer_ = nullptr;
+    }
+}
+
+// Ends it, if it hasn't ended by itself, and clears up after it.
+void Service::close_daemon() {
     if (stdin_fd_ >= 0) {
         ::close(stdin_fd_); // EOF also means quit, should the line not arrive
         stdin_fd_ = -1;
     }
-
-    // The daemon releases its ports within ~2s; past that it is stuck.
+    // It withdraws its announcement and gives the radio back within 2 s; past
+    // that it is stuck.
     int status = 0;
     bool exited = false;
-    for (int i = 0; i < 30 && !exited; ++i) {
-        exited = waitpid(pid_, &status, WNOHANG) == pid_;
+    for (int i = 0; i < 300 && !exited; ++i) {
+        exited = waitpid(pid_, &status, WNOHANG) != 0;
         if (!exited) {
-            usleep(100 * 1000);
+            usleep(10 * 1000);
         }
     }
     if (!exited) {
         kill(pid_, SIGKILL);
         waitpid(pid_, &status, 0);
     }
+    if (WIFSIGNALED(status)) {
+        LOG_WARN("zerodrop-daemon ended by signal {}", WTERMSIG(status));
+    }
     pid_ = -1;
     if (reader_.joinable()) {
         reader_.join();
-    }
-    platform::remove_wake_handler(this);
-    if (poll_timer_) {
-        lv_timer_delete(poll_timer_);
-        poll_timer_ = nullptr;
     }
 }
 
@@ -284,20 +316,60 @@ void Service::update_options(const ServiceOptions& options) {
     if (!settings_path_.empty() && !save_service_settings(settings_path_, options)) {
         LOG_WARN("could not save settings to {}", settings_path_);
     }
+    options_ = options;
     if (restart) {
-        // Keep what the user has received across the restart.
-        auto inbox = state_.inbox;
-        stop();
-        start(options);
-        state_.inbox = std::move(inbox);
-        changed();
+        crashes_ = 0;
+        this->restart();
         return;
     }
-    options_ = options;
     if (auto_accept_changed) {
+        state_.auto_accept = options.auto_accept;
         write_command(json{{"cmd", "set_auto_accept"}, {"on", options.auto_accept}}.dump());
     }
     changed();
+}
+
+void Service::restart() {
+    stop();
+    const auto options = options_;
+    start(options);
+}
+
+void Service::restart_cb(lv_timer_t* timer) {
+    auto* self = static_cast<Service*>(lv_timer_get_user_data(timer));
+    self->restart_timer_ = nullptr; // one-shot: LVGL deletes it after this call
+    self->restart();
+}
+
+// Its output ended without a goodbye.
+void Service::daemon_ended() {
+    close_daemon();
+    if (now_ms() - started_ms_ > kRanWellMs) {
+        crashes_ = 0;
+    }
+    ++crashes_;
+    state_.request.reset();
+    state_.devices.clear();
+    state_.scanning = false;
+    if (state_.transfer && state_.transfer->phase != Transfer::Phase::Done) {
+        state_.transfer->phase = Transfer::Phase::Done;
+        state_.transfer->ok = false;
+        state_.transfer->result = "The AirDrop service stopped.";
+    }
+    if (state_.status == ServiceState::Status::Failed) {
+        return; // it said why (a `fatal` event), and would say so again
+    }
+    if (crashes_ > kMaxCrashes) {
+        state_.status = ServiceState::Status::Failed;
+        state_.status_text = "The AirDrop service keeps stopping. R tries again.";
+        LOG_ERROR("zerodrop-daemon keeps ending; see {}", options_.log_path);
+    } else {
+        state_.status = ServiceState::Status::Starting;
+        state_.status_text = "Restarting AirDrop";
+        LOG_ERROR("zerodrop-daemon ended unexpectedly, starting it again; see {}", options_.log_path);
+        restart_timer_ = lv_timer_create(restart_cb, 1000, this);
+        lv_timer_set_repeat_count(restart_timer_, 1);
+    }
 }
 
 void Service::reader_loop(int fd) {
@@ -363,13 +435,8 @@ void Service::poll() {
             changed();
         }
     }
-    if (finished && !stopping_ && state_.status != ServiceState::Status::Failed) {
-        // A `fatal` event already set Failed with its reason; this is a crash.
-        state_.status = ServiceState::Status::Failed;
-        state_.status_text = "Daemon exited unexpectedly";
-        state_.transfer.reset();
-        state_.request.reset();
-        LOG_ERROR("zerodrop-daemon exited: {}", state_.status_text);
+    if (finished && !stopping_ && pid_ > 0) {
+        daemon_ended();
         changed();
     }
 }
@@ -386,6 +453,28 @@ void Service::apply(const std::string& line) {
     }
     const auto ev = str(event, "ev");
 
+    if (ev == "progress") {
+        auto& transfer = state_.transfer;
+        if (!transfer || transfer->phase == Transfer::Phase::Done) {
+            return;
+        }
+        const bool news = transfer->phase != Transfer::Phase::Running || transfer->stalled;
+        transfer->phase = Transfer::Phase::Running;
+        const auto done = u64(event, "done");
+        if (done != transfer->done || transfer->last_change_ms == 0) {
+            transfer->last_change_ms = now_ms();
+            transfer->stalled = false;
+        }
+        transfer->done = done;
+        transfer->total = u64(event, "total");
+        transfer->speed = u64(event, "speed");
+        if (news) {
+            changed();
+        } else {
+            lv_subject_set_int(&progress_, ++progress_value_);
+        }
+        return;
+    }
     if (ev == "ready") {
         state_.status = ServiceState::Status::Ready;
         state_.status_text = "Ready";
@@ -440,9 +529,9 @@ void Service::apply(const std::string& line) {
         item.from = str(event, "alias");
         item.text = str(event, "text");
         item.received_at = static_cast<int64_t>(std::time(nullptr));
-        state_.inbox.push_front(item);
         state_.popup = item;
         LOG_INFO("received a link from {}", item.from);
+        add_to_inbox(std::move(item));
     }
     else if (ev == "request") {
         IncomingRequest request;
@@ -489,19 +578,6 @@ void Service::apply(const std::string& line) {
             state_.transfer->total = u64(event, "total");
         }
     }
-    else if (ev == "progress") {
-        if (state_.transfer && state_.transfer->phase != Transfer::Phase::Done) {
-            state_.transfer->phase = Transfer::Phase::Running;
-            const auto done = u64(event, "done");
-            if (done != state_.transfer->done || state_.transfer->last_change_ms == 0) {
-                state_.transfer->last_change_ms = now_ms();
-                state_.transfer->stalled = false;
-            }
-            state_.transfer->done = done;
-            state_.transfer->total = u64(event, "total");
-            state_.transfer->speed = u64(event, "speed");
-        }
-    }
     else if (ev == "send_done" || ev == "recv_done") {
         const bool receive = ev == "recv_done";
         Transfer transfer = state_.transfer.value_or(Transfer{});
@@ -530,7 +606,7 @@ void Service::apply(const std::string& line) {
                     }
                 }
             }
-            state_.inbox.push_front(std::move(item));
+            add_to_inbox(std::move(item));
         }
     }
     else if (ev == "log") {
@@ -555,10 +631,15 @@ void Service::apply(const std::string& line) {
         return;
     }
 
+    changed();
+}
+
+void Service::add_to_inbox(InboxItem item) {
+    item.id = ++last_inbox_id_;
+    state_.inbox.push_front(std::move(item));
     while (state_.inbox.size() > kMaxInboxItems) {
         state_.inbox.pop_back();
     }
-    changed();
 }
 
 void Service::write_command(const std::string& line) {
@@ -570,7 +651,16 @@ void Service::write_command(const std::string& line) {
     }
 }
 
+bool Service::busy() const {
+    return state_.request || (state_.transfer && state_.transfer->phase != Transfer::Phase::Done);
+}
+
 void Service::refresh() {
+    if (pid_ <= 0) {
+        crashes_ = 0;
+        restart();
+        return;
+    }
     write_command(R"({"cmd":"refresh"})");
 }
 

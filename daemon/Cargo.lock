@@ -1369,13 +1369,14 @@ dependencies = [
 
 [[package]]
 name = "zerodrop-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "futures-util",
  "gethostname",
  "getrandom 0.3.4",
  "owly-airdrop",
  "owly-awdl",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

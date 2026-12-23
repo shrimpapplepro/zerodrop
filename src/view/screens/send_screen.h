@@ -27,6 +27,8 @@ private:
     bool on_key(uint32_t key) override;
 
     void render();
+    int cursor(); // the selected device's row, or -1
+    void select_row(int row);
     void send_to_selected();
     static void changed_cb(lv_observer_t* observer, lv_subject_t* subject);
 
@@ -36,7 +38,7 @@ private:
     lv_obj_t* heading_{nullptr};
     lv_obj_t* scanning_{nullptr};
     lv_obj_t* list_{nullptr};
-    std::string cursor_key_; // the device under the cursor
+    int last_row_{0}; // where the cursor was seen last
 
     const lv_font_t* font_title_{nullptr};
     const lv_font_t* font_body_{nullptr};

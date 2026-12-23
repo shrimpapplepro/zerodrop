@@ -124,12 +124,12 @@ const std::string& BaseViewModel::target_alias() const {
     return model_.target_alias();
 }
 
-int BaseViewModel::selected_device() const {
+const std::string& BaseViewModel::selected_device() const {
     return model_.selected_device();
 }
 
-void BaseViewModel::set_selected_device(int index) {
-    model_.set_selected_device(index);
+void BaseViewModel::set_selected_device(const std::string& fingerprint) {
+    model_.set_selected_device(fingerprint);
 }
 
 void BaseViewModel::request_quit() {

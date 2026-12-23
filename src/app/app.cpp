@@ -17,6 +17,7 @@
 #include "setup_overlay.h"
 #include "transfer_overlay.h"
 #include "airdrop_service.h"
+#include "app_update.h"
 
 #include <csignal>
 #include <cstdlib>
@@ -119,6 +120,20 @@ net::ServiceOptions service_options() {
     std::filesystem::create_directories(dir, error);
     options.log_path = (dir / "daemon.log").string();
     net::load_service_settings((dir / "settings.conf").string(), options);
+    return options;
+}
+
+// ZeroDrop is published on GitHub. In the CardputerZero store it would be
+// Source::Store: the store updates its apps itself.
+net::AppUpdate::Options update_options(bool automatic) {
+    net::AppUpdate::Options options;
+    options.source = net::AppUpdate::Source::GitHub;
+    options.name = "ZeroDrop";
+    options.package = "zerodrop";
+    options.version = APP_VERSION;
+    options.repository = "shrimpapplepro/zerodrop";
+    options.state_path = (state_directory() / "update.conf").string();
+    options.automatic = automatic;
     return options;
 }
 
@@ -288,6 +303,8 @@ lv_display_t* init_device_display() {
 int Application::run() {
     logger::Logger::init();
     logger::Logger::set_tag("zerodrop");
+    // If whoever started this ignores it, the exit codes of our children are lost.
+    std::signal(SIGCHLD, SIG_DFL);
 
     lv_init();
 
@@ -317,6 +334,11 @@ int Application::run() {
         LOG_WARN("failed to load config {}: {}; using defaults", loaded_config_path, config_error);
     }
 
+    // First, since the radio takes the longest.
+    auto& service = net::Service::instance();
+    service.set_settings_path((state_directory() / "settings.conf").string());
+    service.start(service_options());
+
 #if USE_DESKTOP
     DesktopSimulatorFrame simulator_frame(assets);
     auto* display = simulator_frame.display();
@@ -330,6 +352,7 @@ int Application::run() {
 #endif
     if (!display) {
         LOG_ERROR("failed to initialize display");
+        service.stop();
         return 1;
     }
 
@@ -353,10 +376,8 @@ int Application::run() {
     screen_manager.start();
 #endif
 
-    // AirDrop: start the daemon, and float the transfer card over every page.
-    auto& service = net::Service::instance();
-    service.set_settings_path((state_directory() / "settings.conf").string());
-    service.start(service_options());
+    auto& update = net::AppUpdate::instance();
+    update.start(update_options(service.options().update_check));
     view::widgets::TransferOverlay transfer_overlay(view_model, assets);
     view::widgets::SetupOverlay setup_overlay(view_model, assets, transfer_overlay);
 
@@ -377,7 +398,9 @@ int Application::run() {
 #endif
     LOG_INFO("LVGL app started at {}x{}", lv_display_get_horizontal_resolution(display),
              lv_display_get_vertical_resolution(display));
-    while (running && !g_stop_signal
+    // After an update, but not in the middle of a transfer.
+    const auto restart = [&] { return update.restart_wanted() && !service.busy(); };
+    while (running && !g_stop_signal && !restart()
 #if USE_DESKTOP
            && simulator_frame.process_events()
 #endif
@@ -401,13 +424,17 @@ int Application::run() {
     if (quit_observer) {
         lv_observer_remove(quit_observer);
     }
+    const bool restarting = running && !g_stop_signal && restart();
+    if (restarting) {
+        LOG_INFO("starting again as {}", update.latest().version);
+        lv_refr_now(display); // the card says so while the radio goes down
+    }
     service.stop();
     if (dark_mode_observer) {
         lv_observer_remove(dark_mode_observer);
     }
 
-
-    return 0;
+    return restarting ? kRestart : 0;
 }
 
 } // namespace app

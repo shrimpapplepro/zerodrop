@@ -62,9 +62,10 @@ public:
     Selection& selection() { return selection_; }
     const Selection& selection() const { return selection_; }
 
-    // Send tab cursor, kept across page visits.
-    int selected_device() const;
-    void set_selected_device(int index);
+    // The device under the Send tab's cursor (its fingerprint), kept across
+    // page visits.
+    const std::string& selected_device() const;
+    void set_selected_device(std::string fingerprint);
 
 private:
     bool dark_mode_ = true;
@@ -72,7 +73,7 @@ private:
     Selection selection_;
     std::string target_fingerprint_;
     std::string target_alias_;
-    int selected_device_ = 0;
+    std::string selected_device_;
 };
 
 } // namespace model

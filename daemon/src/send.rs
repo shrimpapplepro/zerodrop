@@ -19,6 +19,10 @@ use crate::util::{Speed, human_bytes, plural, tree_size};
 /// take 15 s.
 const FIND_LIMIT: Duration = Duration::from_secs(20);
 
+/// How long the other person has to accept. Owly's 20 s can be over before a
+/// phone is out of the pocket and unlocked; ESC cancels sooner.
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
 pub struct Job {
     pub key: String,
     pub alias: String,
@@ -63,7 +67,9 @@ pub async fn run(
     };
     emit(json!({"ev": "send_waiting", "alias": job.alias, "count": count, "total": total, "text": job.link}));
 
-    let sender = match Sender::new(Config::new(name, own_id(&up))) {
+    let mut config = Config::new(name, own_id(&up));
+    config.ask_timeout = ANSWER_LIMIT;
+    let sender = match Sender::new(config) {
         Ok(sender) => sender,
         Err(e) => return fail(format!("TLS setup failed: {e}")),
     };
@@ -133,4 +139,16 @@ async fn find(sender: &Sender, key: &str, nearby: &Nearby) -> Option<Device> {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ANSWER_LIMIT;
+
+    /// Between two of these, the sender must not hang up while the card is
+    /// still on the other screen.
+    #[test]
+    fn answer_limit_outlasts_our_own_receiver() {
+        assert!(ANSWER_LIMIT > crate::receive::ASK_TIMEOUT);
+    }
 }
