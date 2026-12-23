@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 23 Dec 2026 18:09:03 +0800
+Subject: [PATCH] Gather packets for up to 2 ms to fill A-MSDUs
+
+---
+ crates/owly-awdl/src/node.rs   | 72 +++++++++++++++++++++++------
+ crates/owly-awdl/tests/node.rs | 82 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 141 insertions(+), 13 deletions(-)
+
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 48050e2..363cff8 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -207,8 +207,12 @@ const BURST: usize = 64;
+ const BURST_PAUSE_US: u64 = 500;
+ /// The most packets in one A-MSDU.
+ const AMSDU_PACKETS: usize = 8;
+-/// What a peer that announces no HT capabilities is assumed to take.
+-const AMSDU_DEFAULT_MAX: usize = 3839;
++
++/// A packet waits this long at most for others to fill its A-MSDU with.
++const GATHER_US: u64 = 2_000;
++/// It waits only when the last unicast went this recently, so a request or
++/// a reply on its own goes at once.
++const GATHER_RECENT_US: u64 = 5_000;
+ 
+ struct Queued {
+     packet: Ipv6Packet,
+@@ -234,6 +238,8 @@ pub struct Node {
+     next_echo: Time,
+     /// Set when a burst was cut short.
+     resume: Option<Time>,
++    /// When unicast last went out.
++    last_unicast: Option<Time>,
+     /// The sync master and its channel, while its sequence has no slot on
+     /// ours (a shared radio).
+     no_overlap: Option<(MacAddr, u8)>,
+@@ -260,6 +266,7 @@ impl Node {
+             awdl_seq: 0,
+             echo_seq: 0,
+             resume: None,
++            last_unicast: None,
+             no_overlap: None,
+             stats: Stats::default(),
+         }
+@@ -794,6 +801,43 @@ impl Node {
+         }
+     }
+ 
++    /// The most an A-MSDU to `peer` may carry; `None` when it gets plain
++    /// frames.
++    fn amsdu_limit(&self, peer: &Peer) -> Option<usize> {
++        let ht = peer.ht.filter(|_| self.cfg.amsdu)?;
++        let frame = self.cfg.max_frame.saturating_sub(frame::HEADER_LEN + 2);
++        Some(ht.max_amsdu().min(frame))
++    }
++
++    /// Until when `first` waits for more packets to share an A-MSDU with,
++    /// given those queued behind it; `None` when it goes now. A frame takes
++    /// the air about as long for its preamble, contention and gaps as for
++    /// 2 to 4 kB of data at MCS 7 to 15, so while packets keep coming, one a
++    /// frame wastes most of it.
++    fn gather_until<'a>(
++        &self,
++        peer: &Peer,
++        first: &Queued,
++        behind: impl Iterator<Item = &'a Queued>,
++        now: Time,
++    ) -> Option<Time> {
++        let limit = self.amsdu_limit(peer)?;
++        let until = first.at.plus(GATHER_US);
++        if now >= until || now.since(self.last_unicast?) > GATHER_RECENT_US {
++            return None;
++        }
++        let mut len = frame::amsdu_subframe_len(first.packet.data.len());
++        let mut packets = 1;
++        for q in behind.filter(|q| q.packet.dst == first.packet.dst) {
++            len += frame::amsdu_subframe_len(q.packet.data.len()) + 3;
++            packets += 1;
++            if packets == AMSDU_PACKETS || len > limit {
++                return None;
++            }
++        }
++        Some(until)
++    }
++
+     fn send_unicast(&mut self, now: Time, sent: &mut usize, out: &mut Vec<Action>) {
+         if self.unicast.is_empty() {
+             return;
+@@ -805,10 +849,10 @@ impl Node {
+             let dst = q.packet.dst;
+             let open = *sent < BURST
+                 && !blocked.contains(&dst)
+-                && self
+-                    .peers
+-                    .get(&dst)
+-                    .is_some_and(|p| self.unicast_wait(p, now) == 0);
++                && self.peers.get(&dst).is_some_and(|p| {
++                    self.unicast_wait(p, now) == 0
++                        && self.gather_until(p, &q, items.iter(), now).is_none()
++                });
+             if !open {
+                 if !blocked.contains(&dst) {
+                     blocked.push(dst);
+@@ -819,11 +863,7 @@ impl Node {
+             let peer = &self.peers[&dst];
+             let rate = self.cfg.rate.for_peer(peer.ht.as_ref());
+             let mut batch = Vec::from([q]);
+-            if self.cfg.amsdu && peer.ht.is_some() {
+-                let limit = peer
+-                    .ht
+-                    .map_or(AMSDU_DEFAULT_MAX, |h| h.max_amsdu())
+-                    .min(self.cfg.max_frame.saturating_sub(frame::HEADER_LEN + 2));
++            if let Some(limit) = self.amsdu_limit(peer) {
+                 let mut len = frame::amsdu_subframe_len(batch[0].packet.data.len());
+                 let mut rest = VecDeque::new();
+                 while let Some(next) = items.pop_front() {
+@@ -848,6 +888,7 @@ impl Node {
+                 frame::amsdu_frame(self.cfg.addr, dst, seq, awdl_seq, &packets)
+             };
+             self.stats.tx_unicast += batch.len() as u64;
++            self.last_unicast = Some(now);
+             *sent += 1;
+             out.push(Action::Transmit {
+                 at: now,
+@@ -875,13 +916,18 @@ impl Node {
+             t = t.min(now.plus(self.multicast_wait(now).max(1)));
+         }
+         let mut seen: Vec<MacAddr> = Vec::new();
+-        for q in &self.unicast {
++        for (i, q) in self.unicast.iter().enumerate() {
+             if seen.contains(&q.packet.dst) {
+                 continue;
+             }
+             seen.push(q.packet.dst);
+             if let Some(p) = self.peers.get(&q.packet.dst) {
+-                t = t.min(now.plus(self.unicast_wait(p, now).max(1)));
++                let mut wait = self.unicast_wait(p, now).max(1);
++                let behind = self.unicast.iter().skip(i + 1);
++                if let Some(until) = self.gather_until(p, q, behind, now) {
++                    wait = wait.max(until.since(now));
++                }
++                t = t.min(now.plus(wait));
+             }
+         }
+         t.max(now)
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 5c58b4b..475700e 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -545,3 +545,85 @@ fn block_ack_sessions_are_accepted_only_when_asked_to() {
+         assert_eq!(answered, accept);
+     }
+ }
++
++/// A node that sends A-MSDUs, on a channel the phone never leaves, just
++/// after it sent one packet by itself.
++fn gathering() -> (Node, Time) {
++    let radio = RadioConstraints {
++        channel: Channel(149),
++        presence: Presence::Fixed,
++    };
++    let mut cfg = Config::new(US, "owly", radio);
++    cfg.amsdu = true;
++    cfg.max_frame = 8192;
++    cfg.neighbour_echo = false;
++    let mut n = Node::new(cfg, START);
++    let t = meet(&mut n, &seq([149; SLOTS])).plus(20_000);
++    assert_eq!(unicast(&host_sends(&mut n, t, 0)), 1, "nothing to wait for");
++    (n, t)
++}
++
++fn host_sends(n: &mut Node, at: Time, number: u16) -> Vec<Action> {
++    let packet = Ipv6Packet::echo_request(US, PHONE, 7, number, b"gathered");
++    n.handle(Input::Outbound { now: at, packet }).collect()
++}
++
++/// The frames to the phone among `actions`.
++fn unicast(actions: &[Action]) -> usize {
++    actions
++        .iter()
++        .filter(|a| matches!(a, Action::Transmit { frame, .. } if frame.to == PHONE))
++        .count()
++}
++
++fn armed(actions: &[Action]) -> Time {
++    actions
++        .iter()
++        .rev()
++        .find_map(|a| match a {
++            Action::ArmTimer(t) => Some(*t),
++            _ => None,
++        })
++        .expect("a timer")
++}
++
++#[test]
++fn packets_that_follow_each_other_fill_an_amsdu() {
++    let (mut n, t) = gathering();
++    for i in 1..8 {
++        let a = host_sends(&mut n, t.plus(100 * u64::from(i)), i);
++        assert_eq!(unicast(&a), 0, "packet {i} waits for more");
++    }
++    assert_eq!(unicast(&host_sends(&mut n, t.plus(800), 8)), 1);
++    assert_eq!((n.stats().tx_unicast, n.stats().tx_amsdu), (9, 1));
++    assert_eq!(n.backlog(), 0);
++}
++
++#[test]
++fn an_amsdu_that_doesnt_fill_goes_after_2_ms() {
++    let (mut n, t) = gathering();
++    host_sends(&mut n, t.plus(500), 1);
++    let a = host_sends(&mut n, t.plus(700), 2);
++    let due = armed(&a);
++    assert!(due <= t.plus(2_500), "armed for {due:?}");
++    assert_eq!(unicast(&tick(&mut n, t.plus(2_400))), 0);
++    assert_eq!(unicast(&tick(&mut n, t.plus(2_500))), 1, "both in one");
++    assert_eq!((n.stats().tx_unicast, n.stats().tx_amsdu), (3, 1));
++}
++
++#[test]
++fn a_packet_after_a_pause_waits_for_none() {
++    let (mut n, t) = gathering();
++    assert_eq!(unicast(&host_sends(&mut n, t.plus(6_000), 1)), 1);
++    assert_eq!(n.stats().tx_amsdu, 0);
++}
++
++#[test]
++fn without_amsdus_no_packet_waits() {
++    let mut n = node(149, Presence::Fixed);
++    let t = meet(&mut n, &seq([149; SLOTS])).plus(20_000);
++    for i in 0..5 {
++        let a = host_sends(&mut n, t.plus(100 * u64::from(i)), i);
++        assert_eq!(unicast(&a), 1);
++    }
++}

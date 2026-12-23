@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:03:48 +0800
+Subject: [PATCH] Package it as ZeroDrop's build
+
+---
+ packaging/package.sh | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/packaging/package.sh b/packaging/package.sh
+index 09085c6..4e01b77 100755
+--- a/packaging/package.sh
++++ b/packaging/package.sh
+@@ -56,7 +56,7 @@ fi
+ # The workspace version, as the AUR's pkgver is, and the packaging's own
+ # revision, for a change to the packaging alone.
+ VERSION=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml")
+-RELEASE=1
++RELEASE=1zerodrop1
+ [ -n "$VERSION" ] || { echo "packaging/package.sh: no workspace version in Cargo.toml" >&2; exit 1; }
+ 
+ (cd "$ROOT" && cargo build --release --locked -p owlyd -p owly-cli)
+@@ -96,7 +96,7 @@ if [ "$FORMAT" = deb ]; then
+ Package: owly
+ Version: $VERSION-$RELEASE
+ Architecture: $ARCH
+-Maintainer: T4T5 <t4t5@hey.com>
++Maintainer: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+ Installed-Size: $(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)
+ Depends: $SHLIBS, dbus, systemd, polkitd, network-manager, iproute2, iputils-ping, mount
+ Recommends: hostapd
+@@ -108,6 +108,10 @@ Description: AirDrop's Wi-Fi radio on Linux
+  AWDL in userspace, for Wi-Fi cards without Apple's Broadcom firmware:
+  owlyd, the system service that leases the radio out over D-Bus, and the
+  owly CLI: doctor, test-card, send and receive.
++ .
++ This is ZeroDrop's build of Owly 0.5.0, with changes of its own that Owly's
++ authors have not seen. Report problems with it to ZeroDrop, not to Owly:
++ https://github.com/shrimpapplepro/zerodrop
+ EOF
+   PKG=$OUT/owly_$VERSION-${RELEASE}_$ARCH.deb
+   dpkg-deb --root-owner-group -Zxz --build "$STAGE" "$PKG" > /dev/null

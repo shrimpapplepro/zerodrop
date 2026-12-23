@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 23 Dec 2026 18:31:03 +0800
+Subject: [PATCH] Active monitor: tune for real after a late wpa_supplicant
+
+---
+ crates/owly-radio/src/injection/setup.rs | 34 +++++++++++----
+ crates/owly-radio/tests/injection.rs     | 53 +++++++++++++++++++++++-
+ 2 files changed, 78 insertions(+), 9 deletions(-)
+
+diff --git a/crates/owly-radio/src/injection/setup.rs b/crates/owly-radio/src/injection/setup.rs
+index 2c5beb2..b9fcb15 100644
+--- a/crates/owly-radio/src/injection/setup.rs
++++ b/crates/owly-radio/src/injection/setup.rs
+@@ -23,6 +23,12 @@ use crate::sys::Ops;
+ 
+ /// How long the active monitor has to take a channel while it's busy.
+ const BUSY_WAIT: Duration = Duration::from_millis(500);
++/// How many looks, 50 ms apart, find the station still a monitor before the
++/// active one's channel is taken for good. wpa_supplicant has let go of it
++/// 0.6 s after NetworkManager.
++const STEADY: u32 = 16;
++/// How often [`Setup::wait`] looks.
++const POLL: Duration = Duration::from_millis(50);
+ 
+ /// What a setup leaves for AWDL.
+ pub(crate) struct Prepared {
+@@ -574,18 +580,32 @@ impl Setup<'_> {
+             // won't tune the monitor (EBUSY) until the station is a monitor
+             // again.
+             let mut tries = 0;
++            let mut steady = 0;
+             let mut tuned = Ok(());
+-            self.wait(BUSY_WAIT, || {
+-                tries += 1;
++            self.wait(BUSY_WAIT + STEADY * POLL, || {
+                 if let Some(t) = ops.iface_type(&name).filter(|t| t != "monitor") {
+                     tracing::info!("{name} is {t} again; making it a monitor");
++                    // The active monitor is down meanwhile. mac80211 tunes
++                    // through a plain monitor that came up while nothing
++                    // else was; without one it takes every channel and
++                    // stays on the one it was on.
++                    let _ = ops.set_up(MONITOR, false);
+                     let _ = ops.set_up(&name, false);
+                     let _ = ops.set_kind(&name, Kind::Monitor { active: false });
+                     let _ = ops.set_up(&name, true);
++                    let _ = ops.set_up(MONITOR, true);
++                    steady = 0;
+                 }
+-                let _ = ops.set_freq(&name, f);
+-                tuned = ops.set_freq(MONITOR, f);
+-                !matches!(&tuned, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
++                if steady == 0 {
++                    tries += 1;
++                    let _ = ops.set_freq(&name, f);
++                    tuned = ops.set_freq(MONITOR, f);
++                    if let Err(e) = &tuned {
++                        return e.kind() != io::ErrorKind::ResourceBusy;
++                    }
++                }
++                steady += 1;
++                steady > STEADY
+             });
+             match tuned {
+                 Ok(()) => {
+@@ -612,8 +632,8 @@ impl Setup<'_> {
+             if waited >= limit {
+                 return false;
+             }
+-            self.ops.sleep(Duration::from_millis(50));
+-            waited += Duration::from_millis(50);
++            self.ops.sleep(POLL);
++            waited += POLL;
+         }
+     }
+ }
+diff --git a/crates/owly-radio/tests/injection.rs b/crates/owly-radio/tests/injection.rs
+index efd4351..d4e67ef 100644
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -30,6 +30,7 @@ struct Iface {
+     kind: String,
+     mac: MacAddr,
+     freq: Option<u32>,
++    up: bool,
+ }
+ 
+ /// A Wi-Fi card with a station on `wlan0`, connected through
+@@ -55,6 +56,11 @@ struct FakeOps {
+     /// wpa_supplicant lets go late: the station is a station again once
+     /// the monitor is added.
+     late_supplicant: bool,
++    /// The same, but only once the monitor has its channel.
++    later_supplicant: Mutex<bool>,
++    /// mac80211 has the plain monitor it tunes through: one that came up
++    /// while nothing else was.
++    tuner: Mutex<bool>,
+     /// UFW is on.
+     ufw: bool,
+     /// rfkill blocks the card: Wi-Fi is turned off.
+@@ -108,6 +114,7 @@ impl FakeOps {
+                 kind: "managed".into(),
+                 mac: STATION_MAC.parse().unwrap(),
+                 freq: Some(5220),
++                up: true,
+             },
+         );
+         FakeOps {
+@@ -122,6 +129,8 @@ impl FakeOps {
+             ibss_refused: false,
+             fail_monitor: false,
+             late_supplicant: false,
++            later_supplicant: Mutex::new(false),
++            tuner: Mutex::new(false),
+             ufw: false,
+             rfkill: false,
+             gateway: Mutex::new(true),
+@@ -254,6 +263,7 @@ impl Ops for FakeOps {
+                 kind: kind_name(kind).into(),
+                 mac: "02:00:00:00:00:99".parse().unwrap(),
+                 freq: None,
++                up: false,
+             },
+         );
+         if name == MONITOR && self.late_supplicant {
+@@ -287,6 +297,16 @@ impl Ops for FakeOps {
+     }
+     fn set_up(&self, iface: &str, up: bool) -> io::Result<()> {
+         self.call(format!("{} {iface}", if up { "up" } else { "down" }));
++        {
++            let mut ifaces = self.ifaces.lock().unwrap();
++            let alone = !ifaces.iter().any(|(name, i)| name != iface && i.up);
++            if let Some(i) = ifaces.get_mut(iface) {
++                i.up = up;
++                if i.kind == "monitor" {
++                    *self.tuner.lock().unwrap() = up && alone;
++                }
++            }
++        }
+         if iface == STATION && !up {
+             self.ifaces.lock().unwrap().get_mut(STATION).unwrap().freq = None;
+             if self.regdom_from_ap {
+@@ -305,7 +325,15 @@ impl Ops for FakeOps {
+         let i = ifaces
+             .get_mut(iface)
+             .ok_or_else(|| io::Error::other("ENODEV"))?;
+-        i.freq = Some(freq);
++        // Without its tuner, mac80211 says yes and stays where it was.
++        if *self.tuner.lock().unwrap() {
++            i.freq = Some(freq);
++        }
++        if iface == MONITOR && std::mem::take(&mut *self.later_supplicant.lock().unwrap()) {
++            let station = ifaces.get_mut(STATION).unwrap();
++            (station.kind, station.freq) = ("managed".into(), None);
++            *self.tuner.lock().unwrap() = false;
++        }
+         Ok(())
+     }
+     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()> {
+@@ -416,6 +444,11 @@ impl Awdl for StandIn {
+ }
+ 
+ impl Fx {
++    /// The channel the active monitor is really on.
++    fn monitor_freq(&self) -> Option<u32> {
++        self.ops.ifaces.lock().unwrap()[MONITOR].freq
++    }
++
+     fn new() -> Self {
+         Fx::with(|_| {})
+     }
+@@ -1204,15 +1237,31 @@ async fn an_active_monitor_outlasts_a_late_supplicant() {
+         .position(|c| *c == format!("up {MONITOR}"))
+         .unwrap();
+     assert_eq!(
+-        calls[up + 1..up + 6],
++        calls[up + 1..up + 8],
+         [
++            format!("down {MONITOR}"),
+             format!("down {STATION}"),
+             format!("type {STATION} monitor"),
+             format!("up {STATION}"),
++            format!("up {MONITOR}"),
+             format!("freq {STATION} 5745"),
+             format!("freq {MONITOR} 5745"),
+         ]
+     );
++    assert_eq!(fx.monitor_freq(), Some(5745), "really tuned");
++    backend.down().await.unwrap();
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn an_active_monitor_outlasts_a_supplicant_later_than_its_channel() {
++    let fx = Fx::with(|o| {
++        mt7612u(o);
++        *o.later_supplicant.lock().unwrap() = true;
++    });
++    let mut backend = fx.backend();
++    backend.up().await.unwrap();
++    assert_eq!(fx.awdl().radio.channel.0, 149);
++    assert_eq!(fx.monitor_freq(), Some(5745), "tuned again");
+     backend.down().await.unwrap();
+ }
+ 

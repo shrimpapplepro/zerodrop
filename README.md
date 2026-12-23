@@ -9,7 +9,8 @@ AirDrop. No app on the other device, no shared Wi-Fi network, no internet.
 </p>
 
 Built on [Owly](https://github.com/t4t5/owly), which implements AirDrop and its
-radio link (AWDL) for Linux.
+radio link (AWDL) for Linux. ZeroDrop uses a modified version of it; see The Owly
+package.
 
 ## What it needs
 
@@ -23,8 +24,10 @@ radio link (AWDL) for Linux.
 
 ## Status
 
-0.2.0, early. On a CardputerZero, sending to and receiving from a real iPhone
-both work.
+0.3.0, early. On a CardputerZero, sending to and receiving from a real iPhone
+both work. With an MT7612U adapter right next to the iPhone, a 120 MB file took
+13.5 s to send and 14 s to receive, nearly 9 MB/s. Further away it is slower; that
+has not been measured.
 
 ## Installing
 
@@ -32,8 +35,8 @@ On the CardputerZero, with the package from the
 [latest release](https://github.com/shrimpapplepro/zerodrop/releases/latest):
 
 ```bash
-curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.2.0/ZeroDrop_0.2.0_m5stack1_arm64.deb
-sudo apt install ./ZeroDrop_0.2.0_m5stack1_arm64.deb
+curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.3.0/ZeroDrop_0.3.0_m5stack1_arm64.deb
+sudo apt install ./ZeroDrop_0.3.0_m5stack1_arm64.deb
 ```
 
 If it doesn't show up in the launcher, restart that:
@@ -49,7 +52,7 @@ It runs one fixed script, `kSetupScript` in
 [`src/net/radio_setup.cpp`](src/net/radio_setup.cpp), which
 
 1. downloads Owly from this repository's
-   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1),
+   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1zerodrop1),
    checks its SHA-256 and installs it with `apt`;
 2. writes `/etc/polkit-1/rules.d/49-zerodrop.rules`, so that your user may turn
    the AirDrop radio on (see Permissions);
@@ -59,7 +62,10 @@ It runs one fixed script, `kSetupScript` in
    else your time zone's. It decides which channels are allowed, so correct
    `country` there if it is wrong.
 
-What is already there is kept, including your own `radio.toml`. If something goes
+What is already there is kept, including your own `radio.toml`. After an update
+of ZeroDrop that comes with a newer Owly, it offers to run the script again.
+
+If something goes
 wrong, `owly doctor` in a terminal says what is missing.
 
 **To undo it:**
@@ -90,17 +96,29 @@ doesn't know. To try one anyway, add `allow_untested = true` to
 
 ### The Owly package
 
-Owly publishes no arm64 package, so the one ZeroDrop downloads is built from its
-unmodified source, with its own script. To build it yourself (Rust 1.88 or newer
-and `dpkg-dev`, on arm64 Debian 13):
+Owly publishes no arm64 package, so ZeroDrop downloads its own build. **It is
+modified:** Owly 0.5.0 (commit `b611c30`) with the changes in
+[`owly/patches`](owly/patches), which Owly's authors have not reviewed. Please
+report problems with it [here](https://github.com/shrimpapplepro/zerodrop/issues),
+not to Owly. The changes:
+
+- On an MT7612U adapter, use an 80 MHz channel to an iPhone heard at -55 dBm or
+  more, and the original 20 MHz rate to one further away.
+- On an MT7612U adapter, pack several packets into each Wi-Fi frame, and use the
+  BBR congestion control, which copes better with the odd lost frame.
+- Start reliably when `wpa_supplicant` lets go of the adapter late. Before, the
+  radio could come up on the wrong channel and see nobody.
+- Send a file while packing it, instead of packing a whole copy first.
+
+`/etc/owly/radio.toml` can turn the first two off: `wide_tx_rate = "off"` and
+`tx_amsdu = false`. To build the package yourself (Rust 1.88 or newer and
+`dpkg-dev`, on arm64 Debian 13):
 
 ```bash
-git clone https://github.com/t4t5/owly && cd owly
-git checkout b611c3024924cf9fa20a048dfeaaafd3ce1e39c2
-packaging/package.sh deb                                # owly_0.5.0-1_arm64.deb
+BUILD_HOST=user@builder tools/build-owly.sh      # dist/owly_0.5.0-1zerodrop1_arm64.deb
 ```
 
-If Owly 0.5.0 or newer is installed already, setup downloads nothing.
+If a newer Owly than that is installed already, setup leaves it alone.
 
 ## Using it
 
@@ -164,6 +182,7 @@ adapter is fine: the app says so and carries on once it is back.
 | --- | --- |
 | `src/` | the app: LVGL 9.5, MVVM, from M5Stack's CardputerZero Template |
 | `daemon/` | the AirDrop side; `src/ipc.rs` is the wire |
+| `owly/patches/` | the changes to Owly; `tools/get-owly.sh` fetches it and applies them |
 | `daemon/examples/send-to.rs` | sends to one address, to test receiving without an Apple device |
 | `tools/fake-daemon.py` | a stand-in daemon, to see every screen without a radio |
 | `~/.config/zerodrop/` | settings, this device's TLS identity, `daemon.log` |
@@ -175,7 +194,7 @@ Raspberry Pi 4 or 5 will do), reached over SSH from any computer.
 
 ```bash
 BUILD_HOST=user@builder tools/build-deb.sh           # dist/*.deb, on arm64 Debian 13
-(cd daemon && cargo test)                            # on Linux
+tools/get-owly.sh && (cd daemon && cargo test)       # on Linux
 HOST=user@builder tools/test-setup-script.sh         # the setup script, in containers
 
 # simulator on a Mac

@@ -198,6 +198,20 @@ bool Setup::owly_installed() {
     return access("/usr/lib/owly/owlyd", X_OK) == 0;
 }
 
+void Setup::check_installed() {
+    // The version the script installs, from the script itself.
+    std::string version = kSetupScript;
+    version.erase(0, version.find("\nOWLY=") + 6);
+    version.resize(version.find('\n'));
+    std::thread([outdated = outdated_, version] {
+        *outdated = run_quiet({"sh", "-c",
+                               "have=$(dpkg-query -W -f='${db:Status-Status} ${Version}' owly) && "
+                               "[ \"${have%% *}\" = installed ] && dpkg --compare-versions \"${have#* }\" lt \"$1\"",
+                               "sh", version}) == 0;
+        if (*outdated) LOG_INFO("the installed owly is older than {}", version);
+    }).detach();
+}
+
 Setup::Sudo Setup::probe_sudo() {
     if (geteuid() == 0) return Sudo::AlreadyRoot;
     if (!on_path("sudo")) return Sudo::Unavailable;
@@ -301,6 +315,7 @@ void Setup::poll() {
             stage_ = Stage::Password;
         } else if (state == Job::State::Succeeded) {
             stage_ = Stage::Idle;
+            *outdated_ = false;
             LOG_INFO("setup done");
             Service::instance().refresh();
         } else {
@@ -332,16 +347,17 @@ user=${1:-}
 case "$user" in ''|-*|*[!a-z0-9_-]*) echo 'Unexpected user name.' >&2; exit 2 ;; esac
 id "$user" >/dev/null 2>&1 || { echo "No such user: $user" >&2; exit 2; }
 
-# github.com/t4t5/owly at b611c30, built for arm64 with its own packaging script.
-OWLY=0.5.0-1
-OWLY_SHA256=9cf7dcdda05df745cda76696eb0bb852ccdab08f23b8c384d4d9c27e4dbdf3d2
+# github.com/t4t5/owly at b611c30 with ZeroDrop's owly/patches, built for arm64
+# by tools/build-owly.sh. A newer one, of anybody's, is left alone.
+OWLY=0.5.0-1zerodrop1
+OWLY_SHA256=83da149dd5bb6725f66a58ddc1fbb5bda03046b3be329c044f3346335c76146b
 URL="https://github.com/shrimpapplepro/zerodrop/releases/download/owly-$OWLY/owly_${OWLY}_arm64.deb"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 have=$(dpkg-query -W -f='${db:Status-Status} ${Version}' owly 2>/dev/null || true)
-if [ "${have%% *}" != installed ] || ! dpkg --compare-versions "${have#* }" ge 0.5.0; then
+if [ "${have%% *}" != installed ] || ! dpkg --compare-versions "${have#* }" ge "$OWLY"; then
   . /etc/os-release
   if [ "${ID:-}:${VERSION_CODENAME:-}:$(dpkg --print-architecture)" != debian:trixie:arm64 ]; then
     echo "ZeroDrop can set this up on 64-bit Debian 13 only, not on ${PRETTY_NAME:-this system}." >&2; exit 3
@@ -387,6 +403,9 @@ with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2], "wb
     echo 'STEP Installing Owly'
     install_packages "$deb"
   fi
+  # After an update, the package leaves an owlyd that is in use running, and
+  # this app is using it. The app connects to the new one by itself.
+  systemctl try-restart owlyd.service 2>/dev/null || true
 fi
 
 # owlyd asks polkit who may use the radio. The launcher has no login session

@@ -111,7 +111,7 @@ pub async fn run(
             fail(match e.kind() {
                 std::io::ErrorKind::TimedOut => format!("{} stopped answering.", job.alias),
                 std::io::ErrorKind::NotFound => "A file is no longer there.".into(),
-                std::io::ErrorKind::StorageFull => "No space left to prepare the files.".into(),
+                std::io::ErrorKind::UnexpectedEof => "A file changed while it was being sent.".into(),
                 _ => e.to_string(),
             })
         }

@@ -125,17 +125,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // Outgoing files are packed into a temporary file first. /tmp is RAM on
-    // the device, so a video would fill the memory: use the SD card.
+    // Where a typed text waits to be sent as a file.
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join(".cache"))
         .join("zerodrop");
-    if std::fs::create_dir_all(&cache).is_ok() {
-        // SAFETY: no other thread exists yet.
-        unsafe { std::env::set_var("TMPDIR", &cache) };
-    }
+    let _ = std::fs::create_dir_all(&cache);
     // Owly leaves the choice of crypto to the program. Apple's side doesn't
     // speak the post-quantum exchange this deprecation is about.
     #[allow(deprecated)]

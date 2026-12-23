@@ -88,6 +88,7 @@ SetupOverlay::SetupOverlay(viewmodel::BaseViewModel& view_model, app::AssetManag
     lv_subject_add_observer_obj(view_model_.dark_mode_subject(), changed_cb, root_, this);
     lv_subject_add_observer_obj(net::Service::instance().revision_subject(), service_cb, root_, this);
     platform::set_modal_key_handler(key_handler, this);
+    net::Setup::instance().check_installed();
 }
 
 SetupOverlay::~SetupOverlay() {
@@ -106,11 +107,14 @@ void SetupOverlay::service_cb(lv_observer_t* observer, lv_subject_t*) {
 }
 
 void SetupOverlay::offer_once() {
-    if (offered_ || net::Service::instance().state().radio != net::ServiceState::Radio::NeedsSetup ||
-        !model::is_tab(view_model_.current_page())) {
+    using Radio = net::ServiceState::Radio;
+    const auto radio = net::Service::instance().state().radio;
+    const bool update = radio == Radio::Up && net::Setup::instance().outdated();
+    if (offered_ || !(radio == Radio::NeedsSetup || update) || !model::is_tab(view_model_.current_page())) {
         return;
     }
     offered_ = true;
+    updating_ = update;
     net::Setup::instance().begin();
 }
 
@@ -127,6 +131,7 @@ void SetupOverlay::render() {
     }
     if (stage == Stage::Idle) {
         lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
+        updating_ = false;
         return;
     }
     lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
@@ -140,18 +145,20 @@ void SetupOverlay::render() {
     lv_color_t note_color = colors.text;
     switch (stage) {
         case Stage::Confirm:
-            title = "Set up AirDrop?";
-            body = net::Setup::owly_installed()
+            title = updating_ ? "Update AirDrop's radio?" : "Set up AirDrop?";
+            body = updating_ ? "A newer Owly, much faster with an MT7612U adapter. 3 MB, from "
+                               "ZeroDrop's GitHub page."
+                   : net::Setup::owly_installed() && !setup.outdated()
                        ? "Lets this app turn on the AirDrop radio, and sets up the USB Wi-Fi adapter."
                        : "AirDrop needs Owly, a small open-source system service. This installs it (3 MB, "
                          "from ZeroDrop's GitHub page) and sets up the USB Wi-Fi adapter.";
             note = setup.sudo() == net::Setup::Sudo::NeedsPassword ? "Asks for your sudo password, once."
                                                                    : "Runs with sudo, once.";
-            hint = "OK Set up          ESC Not now";
+            hint = updating_ ? "OK Update          ESC Not now" : "OK Set up          ESC Not now";
             break;
         case Stage::Password:
             title = "Your sudo password";
-            body = "To set up AirDrop. It isn't saved.";
+            body = updating_ ? "To update AirDrop's radio. It isn't saved." : "To set up AirDrop. It isn't saved.";
             if (setup.bad_password()) {
                 note = "Wrong password. Try again.";
                 note_color = colors.error;
@@ -159,7 +166,7 @@ void SetupOverlay::render() {
             hint = "OK Continue          ESC Cancel";
             break;
         case Stage::Running:
-            title = "Setting up AirDrop...";
+            title = updating_ ? "Updating AirDrop's radio..." : "Setting up AirDrop...";
             body = setup.step();
             note = setup.detail();
             hint = "This can take a minute.";
@@ -167,7 +174,7 @@ void SetupOverlay::render() {
         case Stage::Failed:
             icon = view::ICON_X_CIRCLE;
             accent = colors.error;
-            title = "Setup didn't finish";
+            title = updating_ ? "The update didn't finish" : "Setup didn't finish";
             body = setup.error();
             hint = "OK Try again          ESC Close";
             break;

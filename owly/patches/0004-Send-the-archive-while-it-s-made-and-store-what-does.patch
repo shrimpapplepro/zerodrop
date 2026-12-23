@@ -1,0 +1,899 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 23 Dec 2026 18:51:24 +0800
+Subject: [PATCH] Send the archive while it's made, and store what doesn't
+ shrink
+
+---
+ crates/owly-airdrop/src/driver/sender.rs      | 470 ++++++++++++------
+ .../src/proto/archive/compress.rs             | 103 +++-
+ crates/owly-airdrop/src/proto/sender.rs       |  52 +-
+ crates/owly-airdrop/tests/vectors.rs          |  15 +-
+ 4 files changed, 453 insertions(+), 187 deletions(-)
+
+diff --git a/crates/owly-airdrop/src/driver/sender.rs b/crates/owly-airdrop/src/driver/sender.rs
+index 17c610c..1bdaba7 100644
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -2,11 +2,12 @@
+ //! one fresh TLS connection (HTTP-1), running a
+ //! [`proto::sender::Transfer`](crate::proto::sender::Transfer).
+ //!
+-//! The archive is compressed into a temporary file before the `/Ask`, so the
+-//! upload can carry a `Content-Length` like Finder's (UP-1a).
++//! The archive is made while it's uploaded, so nothing is copied to disk and
++//! the `/Ask` goes out at once, whatever the size. Its length isn't known by
++//! then, which is why the upload is chunked (UP-1a).
+ 
+ use std::fs::File;
+-use std::io::{self, Read, Seek, Write};
++use std::io::{self, Read};
+ use std::net::SocketAddrV6;
+ use std::path::{Path, PathBuf};
+ use std::time::{Duration, SystemTime};
+@@ -23,6 +24,7 @@ use super::tls::{self, Identity};
+ use crate::proto::archive::compress::{Compressor, Encoder};
+ use crate::proto::archive::cpio::{self, Entry};
+ use crate::proto::archive::extract::RelPath;
++use crate::proto::http;
+ use crate::proto::mdns::{SUPPORTS_DVZIP, SUPPORTS_MIXED_TYPES, SUPPORTS_PIPELINING};
+ use crate::proto::messages::{AskFile, Offer};
+ use crate::proto::sender::{self, Action, Config, Outcome, Receiver, ResponseReader, Transfer};
+@@ -32,6 +34,10 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
+ /// A write the receiver doesn't take in this long fails the transfer, so a
+ /// receiver that stops reading can't hold the sender forever (SEC-10).
+ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
++/// The archive is sent in pieces of about this size, with this many ready
++/// ahead of the network.
++const UPLOAD_PIECE: usize = 128 << 10;
++const UPLOAD_AHEAD: usize = 8;
+ 
+ /// What to send.
+ #[derive(Debug, Clone)]
+@@ -40,7 +46,7 @@ pub enum Payload {
+     Urls(Vec<String>),
+ }
+ 
+-/// Upload progress, in bytes of the compressed body.
++/// Upload progress, in bytes of the files.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Progress {
+     pub sent: u64,
+@@ -115,21 +121,19 @@ impl Sender {
+         events: Option<mpsc::UnboundedSender<Event>>,
+     ) -> io::Result<Outcome> {
+         let compressor = compressor(receiver_flags);
+-        let (offer, archive) = match payload {
++        let (offer, mut share) = match payload {
+             Payload::Urls(urls) => (Offer::Urls(urls.clone()), None),
+             Payload::Files(paths) => {
+                 let paths = paths.clone();
+-                let (offer, file, len) =
+-                    tokio::task::spawn_blocking(move || prepare(&paths, compressor))
+-                        .await
+-                        .map_err(io::Error::other)??;
+-                (offer, Some((file, len)))
++                let share = tokio::task::spawn_blocking(move || Share::new(&paths))
++                    .await
++                    .map_err(io::Error::other)??;
++                (share.offer.clone(), Some(share))
+             }
+         };
+         let transfer_id = uuid_v4()?;
+-        let body = archive.as_ref().map(|(_, len)| (compressor, *len));
++        let body = share.as_ref().map(|_| (compressor, None));
+         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
+-        let mut archive = archive.map(|(file, _)| tokio::fs::File::from_std(file));
+ 
+         let mut tls = self.connect(addr).await?;
+         let mut buf = vec![0; 16 << 10];
+@@ -152,10 +156,13 @@ impl Sender {
+                         }
+                     }
+                     Action::SendUpload(head) => {
+-                        let file = archive.as_mut().expect("a file share has an archive");
+-                        match upload(&mut tls, &head, file, events.as_ref()).await {
++                        let share = share.take().expect("one upload, of a file share");
++                        match upload(&mut tls, &head, share, compressor, events.as_ref()).await {
+                             Ok(()) => transfer.upload_sent(),
+-                            Err(e) => {
++                            // Dropped without its last chunk, so the
++                            // receiver knows it doesn't have it all.
++                            Err(UploadError::Files(e)) => return Err(e),
++                            Err(UploadError::Receiver(e)) => {
+                                 // The receiver may have refused and closed;
+                                 // its response, if any, says why.
+                                 tracing::debug!("upload write failed: {e}");
+@@ -204,27 +211,59 @@ async fn read_response<S: AsyncReadExt + Unpin>(stream: &mut S) -> io::Result<se
+     }
+ }
+ 
++/// Why an upload stopped.
++#[derive(Debug)]
++enum UploadError {
++    /// The files couldn't be read to their end.
++    Files(io::Error),
++    /// The receiver didn't take the body.
++    Receiver(io::Error),
++}
++
++/// Sends `head`, then the share's archive as a chunked body (UP-1a), made
++/// while it's sent.
+ async fn upload<S: AsyncWriteExt + Unpin>(
+     stream: &mut S,
+     head: &[u8],
+-    file: &mut tokio::fs::File,
++    share: Share,
++    compressor: Compressor,
+     events: Option<&mpsc::UnboundedSender<Event>>,
+-) -> io::Result<()> {
+-    let total = file.metadata().await?.len();
+-    write(stream, head).await?;
+-    let mut buf = vec![0; 64 << 10];
+-    let mut sent = 0;
+-    loop {
+-        let n = file.read(&mut buf).await?;
+-        if n == 0 {
+-            break;
+-        }
+-        write(stream, &buf[..n]).await?;
+-        sent += n as u64;
++) -> Result<(), UploadError> {
++    let total = share.size;
++    let (pieces, mut ready) = mpsc::channel::<(Vec<u8>, u64)>(UPLOAD_AHEAD);
++    // Ends by itself when `ready` is dropped: nobody takes its pieces.
++    let archive = tokio::task::spawn_blocking(move || {
++        share.archive(compressor, |piece, done| {
++            pieces
++                .blocking_send((http::chunk(&piece), done))
++                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
++        })
++    });
++    write(stream, head).await.map_err(UploadError::Receiver)?;
++    let progress = |sent| {
+         if let Some(events) = events {
+             let _ = events.send(Event::Progress(Progress { sent, total }));
+         }
++    };
++    let mut last = (Vec::new(), 0);
++    while let Some(next) = ready.recv().await {
++        let (chunk, sent) = std::mem::replace(&mut last, next);
++        if !chunk.is_empty() {
++            write(stream, &chunk).await.map_err(UploadError::Receiver)?;
++            progress(sent);
++        }
+     }
++    archive
++        .await
++        .map_err(io::Error::other)
++        .and_then(|done| done)
++        .map_err(UploadError::Files)?;
++    // The end of the archive and of the body in one write: a receiver is
++    // done at the archive's trailer (UP-11), and may close there.
++    let (mut chunk, sent) = last;
++    chunk.extend(http::chunk(&[]));
++    write(stream, &chunk).await.map_err(UploadError::Receiver)?;
++    progress(sent);
+     Ok(())
+ }
+ 
+@@ -269,62 +308,155 @@ fn uuid_v4() -> io::Result<String> {
+     ))
+ }
+ 
+-/// Builds the `/Ask` offer for `paths` and compresses their archive into a
+-/// temporary file, returning it rewound with its length.
+-pub fn prepare(paths: &[PathBuf], compressor: Compressor) -> io::Result<(Offer, File, u64)> {
+-    let mut items = Vec::new();
+-    for path in paths {
+-        let name = path
+-            .file_name()
+-            .and_then(|n| n.to_str())
+-            .ok_or_else(|| invalid(format!("{} has no UTF-8 file name", path.display())))?;
+-        RelPath::file_name(name).map_err(|e| invalid(e.to_string()))?;
+-        if items.iter().any(|(n, _): &(String, PathBuf)| n == name) {
+-            return Err(invalid(format!("two items are called {name}")));
++/// Files and folders ready to be offered: what the `/Ask` says about them,
++/// and every entry their archive will have. Their data is read only while
++/// it's sent.
++#[derive(Debug, Clone)]
++pub struct Share {
++    pub offer: Offer,
++    entries: Vec<(Entry, Option<PathBuf>)>,
++    /// The files' sizes together.
++    size: u64,
++}
++
++impl Share {
++    /// Looks at `paths` and everything under them, and fails if something
++    /// in there can't be read.
++    pub fn new(paths: &[PathBuf]) -> io::Result<Self> {
++        let mut items = Vec::new();
++        for path in paths {
++            let name = path
++                .file_name()
++                .and_then(|n| n.to_str())
++                .ok_or_else(|| invalid(format!("{} has no UTF-8 file name", path.display())))?;
++            RelPath::file_name(name).map_err(|e| invalid(e.to_string()))?;
++            if items.iter().any(|(n, _): &(String, PathBuf)| n == name) {
++                return Err(invalid(format!("two items are called {name}")));
++            }
++            items.push((name.to_string(), path.clone()));
++        }
++        if items.is_empty() {
++            return Err(invalid("nothing to send".into()));
++        }
++
++        let mut share = Share {
++            offer: Offer::Files(Vec::new()),
++            entries: Vec::new(),
++            size: 0,
++        };
++        // UP-2a: the root entry first.
++        share.entry(
++            dir_entry(".", mtime(&std::fs::metadata(&items[0].1)?)),
++            None,
++        );
++        let mut files = Vec::new();
++        for (name, path) in &items {
++            let meta = std::fs::metadata(path)?;
++            let before = share.size;
++            if meta.is_dir() {
++                share.tree(path, &format!("./{name}"))?;
++            } else if meta.is_file() {
++                share.file(path, &format!("./{name}"), &meta)?;
++            } else {
++                return Err(invalid(format!(
++                    "{} isn't a file or directory",
++                    path.display()
++                )));
++            }
++            files.push(AskFile {
++                name: name.clone(),
++                file_type: sender::uti(name, meta.is_dir()).into(),
++                size: Some(share.size - before),
++                bom_path: format!("./{name}"),
++                is_directory: meta.is_dir(),
++            });
+         }
+-        items.push((name.to_string(), path.clone()));
++        share.offer = Offer::Files(files);
++        Ok(share)
+     }
+-    if items.is_empty() {
+-        return Err(invalid("nothing to send".into()));
++
++    fn entry(&mut self, mut entry: Entry, path: Option<PathBuf>) {
++        entry.ino = self.entries.len() as u32 + 1;
++        self.size += entry.size;
++        self.entries.push((entry, path));
+     }
+ 
+-    let mut spool = tempfile::tempfile()?;
+-    let mut writer = ArchiveWriter {
+-        encoder: Encoder::new(compressor, Compression::fast()),
+-        out: io::BufWriter::new(&mut spool),
+-        ino: 1,
+-    };
+-    // UP-2a: the root entry first.
+-    writer.entry(
+-        &dir_entry(".", mtime(&std::fs::metadata(&items[0].1)?)),
+-        None,
+-    )?;
+-    let mut files = Vec::new();
+-    for (name, path) in &items {
+-        let meta = std::fs::metadata(path)?;
+-        let size = if meta.is_dir() {
+-            writer.tree(path, &format!("./{name}"))?
+-        } else if meta.is_file() {
+-            writer.file(path, &format!("./{name}"), &meta)?;
+-            meta.len()
+-        } else {
++    fn file(&mut self, path: &Path, name: &str, meta: &std::fs::Metadata) -> io::Result<()> {
++        if meta.len() > cpio::ODC_MAX_SIZE {
+             return Err(invalid(format!(
+-                "{} isn't a file or directory",
++                "{} is too large for an archive",
+                 path.display()
+             )));
+-        };
+-        files.push(AskFile {
+-            name: name.clone(),
+-            file_type: sender::uti(name, meta.is_dir()).into(),
+-            size: Some(size),
+-            bom_path: format!("./{name}"),
+-            is_directory: meta.is_dir(),
+-        });
++        }
++        // Better to fail now than once the receiver has accepted.
++        File::open(path)?;
++        self.entry(
++            file_entry(name, meta.len(), 0, mtime(meta)),
++            Some(path.into()),
++        );
++        Ok(())
++    }
++
++    /// A directory and everything under it, in name order. Symlinks and
++    /// special files are left out.
++    fn tree(&mut self, path: &Path, name: &str) -> io::Result<()> {
++        self.entry(dir_entry(name, mtime(&std::fs::metadata(path)?)), None);
++        let mut children: Vec<_> = std::fs::read_dir(path)?.collect::<Result<_, _>>()?;
++        children.sort_by_key(|c| c.file_name());
++        for child in children {
++            let Some(child_name) = child.file_name().to_str().map(String::from) else {
++                continue;
++            };
++            if RelPath::file_name(&child_name).is_err() {
++                continue;
++            }
++            let meta = std::fs::symlink_metadata(child.path())?;
++            let child_path = format!("{name}/{child_name}");
++            if meta.is_dir() {
++                self.tree(&child.path(), &child_path)?;
++            } else if meta.is_file() {
++                self.file(&child.path(), &child_path, &meta)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Reads the files and hands their compressed archive to `out` piece by
++    /// piece, each with how many bytes of the files are in it or before it.
++    pub fn archive(
++        &self,
++        compressor: Compressor,
++        mut out: impl FnMut(Vec<u8>, u64) -> io::Result<()>,
++    ) -> io::Result<()> {
++        let mut encoder = Encoder::new(compressor, Compression::fast());
++        let mut piece = Vec::new();
++        let mut done = 0;
++        let mut buf = vec![0; 64 << 10];
++        for (entry, path) in &self.entries {
++            piece.extend(encoder.write(&cpio::odc_header(entry)));
++            let Some(path) = path else { continue };
++            let mut file = File::open(path)?;
++            let mut left = entry.size;
++            while left > 0 {
++                let n = file.read(&mut buf[..(left as usize).min(64 << 10)])?;
++                if n == 0 {
++                    return Err(io::Error::new(
++                        io::ErrorKind::UnexpectedEof,
++                        "file shrank while sending",
++                    ));
++                }
++                left -= n as u64;
++                done += n as u64;
++                piece.extend(encoder.write(&buf[..n]));
++                if piece.len() >= UPLOAD_PIECE {
++                    out(std::mem::take(&mut piece), done)?;
++                }
++            }
++        }
++        piece.extend(encoder.write(&cpio::odc_trailer()));
++        piece.extend(encoder.finish());
++        out(piece, done)
+     }
+-    writer.finish()?;
+-    let len = spool.stream_position()?;
+-    spool.rewind()?;
+-    Ok((Offer::Files(files), spool, len))
+ }
+ 
+ fn invalid(message: String) -> io::Error {
+@@ -369,86 +501,6 @@ pub fn dir_entry(name: &str, mtime: u64) -> Entry {
+     }
+ }
+ 
+-struct ArchiveWriter<W: Write> {
+-    encoder: Encoder,
+-    out: W,
+-    ino: u32,
+-}
+-
+-impl<W: Write> ArchiveWriter<W> {
+-    fn entry(&mut self, entry: &Entry, data: Option<&mut dyn Read>) -> io::Result<()> {
+-        let mut entry = entry.clone();
+-        entry.ino = self.ino;
+-        self.ino += 1;
+-        let header = self.encoder.write(&cpio::odc_header(&entry));
+-        self.out.write_all(&header)?;
+-        if let Some(data) = data {
+-            let mut left = entry.size;
+-            let mut buf = vec![0; 64 << 10];
+-            while left > 0 {
+-                let n = data.read(&mut buf[..(left as usize).min(64 << 10)])?;
+-                if n == 0 {
+-                    return Err(io::Error::new(
+-                        io::ErrorKind::UnexpectedEof,
+-                        "file shrank while sending",
+-                    ));
+-                }
+-                left -= n as u64;
+-                let compressed = self.encoder.write(&buf[..n]);
+-                self.out.write_all(&compressed)?;
+-            }
+-        }
+-        Ok(())
+-    }
+-
+-    fn file(&mut self, path: &Path, name: &str, meta: &std::fs::Metadata) -> io::Result<()> {
+-        if meta.len() > cpio::ODC_MAX_SIZE {
+-            return Err(invalid(format!(
+-                "{} is too large for an archive",
+-                path.display()
+-            )));
+-        }
+-        let mut file = File::open(path)?;
+-        self.entry(
+-            &file_entry(name, meta.len(), 0, mtime(meta)),
+-            Some(&mut file),
+-        )
+-    }
+-
+-    /// A directory and everything under it, in name order. Symlinks and
+-    /// special files are left out. Returns the total file size.
+-    fn tree(&mut self, path: &Path, name: &str) -> io::Result<u64> {
+-        self.entry(&dir_entry(name, mtime(&std::fs::metadata(path)?)), None)?;
+-        let mut children: Vec<_> = std::fs::read_dir(path)?.collect::<Result<_, _>>()?;
+-        children.sort_by_key(|c| c.file_name());
+-        let mut total = 0;
+-        for child in children {
+-            let Some(child_name) = child.file_name().to_str().map(String::from) else {
+-                continue;
+-            };
+-            if RelPath::file_name(&child_name).is_err() {
+-                continue;
+-            }
+-            let meta = std::fs::symlink_metadata(child.path())?;
+-            let child_path = format!("{name}/{child_name}");
+-            if meta.is_dir() {
+-                total += self.tree(&child.path(), &child_path)?;
+-            } else if meta.is_file() {
+-                self.file(&child.path(), &child_path, &meta)?;
+-                total += meta.len();
+-            }
+-        }
+-        Ok(total)
+-    }
+-
+-    fn finish(mut self) -> io::Result<()> {
+-        let trailer = self.encoder.write(&cpio::odc_trailer());
+-        self.out.write_all(&trailer)?;
+-        self.out.write_all(&self.encoder.finish())?;
+-        self.out.flush()
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -464,6 +516,112 @@ mod tests {
+         assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+     }
+ 
++    /// What `upload` writes for a share of `path`, and what it reports.
++    async fn uploaded(
++        share: Share,
++        compressor: Compressor,
++    ) -> (Vec<u8>, Vec<Event>, Result<(), UploadError>) {
++        let (mut ours, mut theirs) = tokio::io::duplex(4096);
++        let (events, mut reported) = mpsc::unbounded_channel();
++        let send =
++            tokio::spawn(
++                async move { upload(&mut ours, b"", share, compressor, Some(&events)).await },
++            );
++        let mut body = Vec::new();
++        theirs.read_to_end(&mut body).await.unwrap();
++        let result = send.await.unwrap();
++        let mut all = Vec::new();
++        while let Some(event) = reported.recv().await {
++            all.push(event);
++        }
++        (body, all, result)
++    }
++
++    // spec: UP-1a, UP-11
++    #[tokio::test]
++    async fn the_archive_is_made_while_it_uploads() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("video.mp4");
++        // Bytes that don't shrink, then some that do.
++        let mut x = 1u32;
++        let mut data: Vec<u8> = std::iter::repeat_with(|| {
++            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (x >> 24) as u8
++        })
++        .take(3_000_000)
++        .collect();
++        data.resize(5_000_000, b'a');
++        std::fs::write(&path, &data).unwrap();
++        for compressor in [Compressor::DvZip, Compressor::Gzip] {
++            let share = Share::new(std::slice::from_ref(&path)).unwrap();
++            let mut direct = Vec::new();
++            share
++                .archive(compressor, |piece, _| {
++                    direct.extend(piece);
++                    Ok(())
++                })
++                .unwrap();
++            // The part that shrinks got smaller, but for up to 1 MiB of it
++            // that was stored before being tried again.
++            assert!((2_900_000..4_100_000).contains(&direct.len()));
++
++            let (body, events, result) = uploaded(share, compressor).await;
++            result.unwrap();
++            let mut decoder =
++                http::BodyDecoder::new(http::BodyKind::Chunked, u64::MAX, &Default::default())
++                    .unwrap();
++            let (mut got, mut at) = (Vec::new(), 0);
++            while !decoder.is_done() {
++                let step = decoder.decode(&body[at..]).unwrap();
++                assert_ne!(step.consumed, 0, "cut short");
++                got.extend_from_slice(&body[at..][step.data]);
++                at += step.consumed;
++            }
++            assert_eq!(at, body.len());
++            assert!(got == direct);
++            let total = data.len() as u64;
++            assert!(events.len() > 10);
++            assert_eq!(
++                events.last(),
++                Some(&Event::Progress(Progress { sent: total, total }))
++            );
++        }
++    }
++
++    // spec: UP-1a
++    #[tokio::test]
++    async fn a_file_that_shrinks_leaves_the_body_unfinished() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("a.bin");
++        std::fs::write(&path, vec![7; 1_000_000]).unwrap();
++        let share = Share::new(std::slice::from_ref(&path)).unwrap();
++        std::fs::write(&path, vec![7; 400_000]).unwrap();
++        let (body, _, result) = uploaded(share, Compressor::DvZip).await;
++        assert!(
++            matches!(result, Err(UploadError::Files(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
++        );
++        assert!(
++            !body.ends_with(b"0\r\n\r\n"),
++            "the receiver would take it for whole"
++        );
++    }
++
++    // spec: UP-1a
++    #[tokio::test]
++    async fn a_receiver_that_leaves_stops_the_reading() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("a.bin");
++        std::fs::File::create(&path)
++            .unwrap()
++            .set_len(50 << 20)
++            .unwrap();
++        let share = Share::new(std::slice::from_ref(&path)).unwrap();
++        let (mut ours, theirs) = tokio::io::duplex(1024);
++        drop(theirs);
++        let result = upload(&mut ours, b"head", share, Compressor::Gzip, None).await;
++        assert!(matches!(result, Err(UploadError::Receiver(_))));
++    }
++
+     // spec: UP-1b, MDNS-5
+     #[test]
+     fn gzip_only_for_a_receiver_whose_flags_leave_out_dvzip() {
+diff --git a/crates/owly-airdrop/src/proto/archive/compress.rs b/crates/owly-airdrop/src/proto/archive/compress.rs
+index 9643d86..15be81e 100644
+--- a/crates/owly-airdrop/src/proto/archive/compress.rs
++++ b/crates/owly-airdrop/src/proto/archive/compress.rs
+@@ -384,7 +384,39 @@ pub struct Encoder {
+ 
+ enum EncoderKind {
+     Gzip(flate2::write::GzEncoder<Vec<u8>>),
+-    DvZip { piece: Vec<u8>, level: Compression },
++    DvZip { piece: Vec<u8>, pieces: Pieces },
++}
++
++/// The most pieces stored without trying to compress them: 1 MiB, after
++/// which data that shrinks again is noticed.
++const MAX_UNTRIED: u32 = 16;
++
++/// Decides piece by piece whether to compress or store (DVZ-1, DVZ-4).
++///
++/// Compressing a photo or a video takes a small computer longer than sending
++/// it, and gains nothing. So after a piece that doesn't shrink the next one
++/// is stored untried, then the next two, and so on, until one does.
++struct Pieces {
++    level: Compression,
++    untried: u32,
++    backoff: u32,
++}
++
++impl Pieces {
++    fn chunk(&mut self, piece: &[u8]) -> Vec<u8> {
++        if self.untried > 0 {
++            self.untried -= 1;
++            return stored_chunk(piece);
++        }
++        let chunk = dvzip_chunk(piece, self.level);
++        if chunk.len() <= piece.len() - piece.len() / 8 {
++            self.backoff = 0;
++            return chunk;
++        }
++        self.backoff = (self.backoff * 2).clamp(1, MAX_UNTRIED);
++        self.untried = self.backoff;
++        stored_chunk(piece)
++    }
+ }
+ 
+ impl Encoder {
+@@ -393,7 +425,11 @@ impl Encoder {
+             Compressor::Gzip => EncoderKind::Gzip(flate2::write::GzEncoder::new(Vec::new(), level)),
+             Compressor::DvZip => EncoderKind::DvZip {
+                 piece: Vec::with_capacity(DVZIP_PIECE),
+-                level,
++                pieces: Pieces {
++                    level,
++                    untried: 0,
++                    backoff: 0,
++                },
+             },
+         };
+         Encoder { kind }
+@@ -405,14 +441,14 @@ impl Encoder {
+                 gz.write_all(data).expect("writing to a Vec can't fail");
+                 std::mem::take(gz.get_mut())
+             }
+-            EncoderKind::DvZip { piece, level } => {
++            EncoderKind::DvZip { piece, pieces } => {
+                 let mut out = Vec::new();
+                 while !data.is_empty() {
+                     let n = data.len().min(DVZIP_PIECE - piece.len());
+                     piece.extend_from_slice(&data[..n]);
+                     data = &data[n..];
+                     if piece.len() == DVZIP_PIECE {
+-                        out.extend(dvzip_chunk(piece, *level));
++                        out.extend(pieces.chunk(piece));
+                         piece.clear();
+                     }
+                 }
+@@ -424,12 +460,21 @@ impl Encoder {
+     pub fn finish(self) -> Vec<u8> {
+         match self.kind {
+             EncoderKind::Gzip(gz) => gz.finish().expect("writing to a Vec can't fail"),
+-            EncoderKind::DvZip { piece, level } if !piece.is_empty() => dvzip_chunk(&piece, level),
++            EncoderKind::DvZip { piece, mut pieces } if !piece.is_empty() => pieces.chunk(&piece),
+             EncoderKind::DvZip { .. } => Vec::new(),
+         }
+     }
+ }
+ 
++/// One stored DVZip chunk: a length with its top bit set, then `piece` as it
++/// is (DVZ-1).
++pub fn stored_chunk(piece: &[u8]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(4 + piece.len());
++    out.extend((piece.len() as u32 | STORED).to_be_bytes());
++    out.extend_from_slice(piece);
++    out
++}
++
+ /// One DVZip chunk: a length, then `piece` as its own zlib stream (DVZ-2).
+ pub fn dvzip_chunk(piece: &[u8], level: Compression) -> Vec<u8> {
+     let mut z = Compress::new(level, true);
+@@ -479,6 +524,47 @@ pub(crate) mod tests {
+             .collect()
+     }
+ 
++    /// The chunks of a DVZip stream: whether each is stored.
++    fn stored(mut stream: &[u8]) -> Vec<bool> {
++        let mut all = Vec::new();
++        while let Some(head) = stream.first_chunk() {
++            let len = u32::from_be_bytes(*head);
++            all.push(len & STORED != 0);
++            stream = &stream[4 + (len & !STORED) as usize..];
++        }
++        all
++    }
++
++    // spec: DVZ-1, DVZ-2, DVZ-4
++    #[test]
++    fn pieces_that_do_not_shrink_are_stored() {
++        let mut x = 1u32;
++        let noise: Vec<u8> = std::iter::repeat_with(|| {
++            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            (x >> 24) as u8
++        })
++        .take(40 * DVZIP_PIECE)
++        .collect();
++        let text = vec![b'a'; 20 * DVZIP_PIECE];
++        let data = [&text[..], &noise, &text, b"end"].concat();
++        let mut e = Encoder::new(Compressor::DvZip, Compression::fast());
++        let mut out = Vec::new();
++        for part in data.chunks(100_001) {
++            out.extend(e.write(part));
++        }
++        out.extend(e.finish());
++        assert!(decode_all(Compressor::DvZip, &out).unwrap() == data);
++
++        let chunks = stored(&out);
++        assert_eq!(chunks.len(), 81);
++        assert_eq!(chunks[..20], [false; 20]);
++        assert_eq!(chunks[20..60], [true; 40]);
++        // Text again: noticed within MAX_UNTRIED pieces, and from then on.
++        let again = chunks[60..].iter().position(|s| !s).unwrap();
++        assert!(again <= MAX_UNTRIED as usize, "{again}");
++        assert!(chunks[60 + again..80].iter().all(|s| !s));
++    }
++
+     #[test]
+     fn gzip_round_trips() {
+         let data = sample();
+@@ -538,13 +624,6 @@ pub(crate) mod tests {
+         n
+     }
+ 
+-    /// A stored chunk (DVZ-1).
+-    fn stored_chunk(data: &[u8]) -> Vec<u8> {
+-        let mut out = (data.len() as u32 | STORED).to_be_bytes().to_vec();
+-        out.extend_from_slice(data);
+-        out
+-    }
+-
+     // spec: T-DVZ-2
+     #[test]
+     fn dvzip_takes_stored_chunks_between_compressed_ones() {
+diff --git a/crates/owly-airdrop/src/proto/sender.rs b/crates/owly-airdrop/src/proto/sender.rs
+index d2f990c..85b9c9e 100644
+--- a/crates/owly-airdrop/src/proto/sender.rs
++++ b/crates/owly-airdrop/src/proto/sender.rs
+@@ -132,9 +132,13 @@ pub fn ask_request(config: &Config, transfer_id: &str, offer: &Offer) -> Vec<u8>
+     plist_request(Path::Ask, &request.to_plist())
+ }
+ 
+-/// The `/Upload` head for a body of `len` bytes (UP-1a, UP-9, UP-10).
+-pub fn upload_head(transfer_id: &str, compressor: Compressor, len: u64) -> Vec<u8> {
+-    let len = len.to_string();
++/// The `/Upload` head for a body of `len` bytes, or a chunked one if the
++/// length isn't known yet (UP-1a, UP-9, UP-10).
++pub fn upload_head(transfer_id: &str, compressor: Compressor, len: Option<u64>) -> Vec<u8> {
++    let framing = match len {
++        Some(len) => ("Content-Length", len.to_string()),
++        None => ("Transfer-Encoding", "chunked".into()),
++    };
+     head(
+         Path::Upload,
+         &[
+@@ -142,7 +146,7 @@ pub fn upload_head(transfer_id: &str, compressor: Compressor, len: u64) -> Vec<u
+             ("TotalBytes", "0"),
+             ("Content-Type", compressor.content_type()),
+             ("Connection", "keep-alive"),
+-            ("Content-Length", &len),
++            (framing.0, &framing.1),
+         ],
+     )
+ }
+@@ -321,19 +325,20 @@ pub struct Transfer {
+     state: State,
+     transfer_id: String,
+     is_url: bool,
+-    upload: Option<(Compressor, u64)>,
++    upload: Option<(Compressor, Option<u64>)>,
+     reader: ResponseReader,
+     actions: VecDeque<Action>,
+ }
+ 
+ impl Transfer {
+-    /// Starts by sending the `/Ask`. `upload` is the compression and length
+-    /// of the body to upload once accepted, for a file share.
++    /// Starts by sending the `/Ask`. `upload` is the compression of the body
++    /// to upload once accepted, for a file share, and its length; without
++    /// one the body is sent chunked.
+     pub fn new(
+         config: &Config,
+         transfer_id: &str,
+         offer: &Offer,
+-        upload: Option<(Compressor, u64)>,
++        upload: Option<(Compressor, Option<u64>)>,
+     ) -> Self {
+         let is_url = matches!(offer, Offer::Urls(_));
+         let actions = VecDeque::from([
+@@ -481,7 +486,8 @@ mod tests {
+         for request in [
+             discover_request(),
+             ask_request(&config, "ID", &file_offer()),
+-            upload_head("ID", Compressor::Gzip, 0),
++            upload_head("ID", Compressor::Gzip, Some(0)),
++            upload_head("ID", Compressor::DvZip, None),
+         ] {
+             let (head, _) = http::parse_request(&request, &http::Limits::default())
+                 .unwrap()
+@@ -493,7 +499,12 @@ mod tests {
+     #[test]
+     fn uploads_once_accepted() {
+         let config = Config::new("Test", "0123456789ab");
+-        let mut t = Transfer::new(&config, "ID", &file_offer(), Some((Compressor::Gzip, 10)));
++        let mut t = Transfer::new(
++            &config,
++            "ID",
++            &file_offer(),
++            Some((Compressor::Gzip, Some(10))),
++        );
+         let actions = drain(&mut t);
+         assert!(matches!(actions[0], Action::Transmit(_)));
+         assert_eq!(actions[1], Action::SetTimer(Some(ASK_TIMEOUT)));
+@@ -523,15 +534,30 @@ mod tests {
+     fn anything_but_200_is_a_decline() {
+         let config = Config::new("Test", "0123456789ab");
+         for reply in [response(403, b""), response(500, b"")] {
+-            let mut t = Transfer::new(&config, "ID", &file_offer(), Some((Compressor::Gzip, 10)));
++            let mut t = Transfer::new(
++                &config,
++                "ID",
++                &file_offer(),
++                Some((Compressor::Gzip, Some(10))),
++            );
+             drain(&mut t);
+             t.receive(&reply);
+             assert_eq!(drain(&mut t).last(), Some(&Action::Done(Outcome::Declined)));
+         }
+-        let mut t = Transfer::new(&config, "ID", &file_offer(), Some((Compressor::Gzip, 10)));
++        let mut t = Transfer::new(
++            &config,
++            "ID",
++            &file_offer(),
++            Some((Compressor::Gzip, Some(10))),
++        );
+         t.receive_eof();
+         assert_eq!(drain(&mut t).last(), Some(&Action::Done(Outcome::Declined)));
+-        let mut t = Transfer::new(&config, "ID", &file_offer(), Some((Compressor::Gzip, 10)));
++        let mut t = Transfer::new(
++            &config,
++            "ID",
++            &file_offer(),
++            Some((Compressor::Gzip, Some(10))),
++        );
+         t.timeout();
+         assert_eq!(drain(&mut t).last(), Some(&Action::Done(Outcome::Declined)));
+     }
+diff --git a/crates/owly-airdrop/tests/vectors.rs b/crates/owly-airdrop/tests/vectors.rs
+index 6241691..0e4fe39 100644
+--- a/crates/owly-airdrop/tests/vectors.rs
++++ b/crates/owly-airdrop/tests/vectors.rs
+@@ -3,11 +3,9 @@
+ 
+ mod harness;
+ 
+-use std::io::Read;
+-
+ use flate2::Compression;
+ use harness::{b64, vectors};
+-use owly_airdrop::driver::sender::prepare;
++use owly_airdrop::driver::sender::Share;
+ use owly_airdrop::proto::archive::compress::{Compressor, Decoder, Encoder};
+ use owly_airdrop::proto::archive::cpio::{self, Entry, Event};
+ use owly_airdrop::proto::plist;
+@@ -128,9 +126,14 @@ fn sender_archive_matches_odc_vectors() {
+             std::fs::write(&path, data).unwrap();
+             paths.push(path);
+         }
+-        let (_, mut file, _) = prepare(&paths, Compressor::Gzip).unwrap();
+         let mut body = Vec::new();
+-        file.read_to_end(&mut body).unwrap();
++        let share = Share::new(&paths).unwrap();
++        share
++            .archive(Compressor::Gzip, |piece, _| {
++                body.extend(piece);
++                Ok(())
++            })
++            .unwrap();
+         let got = entries(&decompress(Compressor::Gzip, &body));
+ 
+         // UP-2a: the root entry first, then the files, as in Finder's layout.
+@@ -156,7 +159,7 @@ fn sender_ask_has_the_ios18_shape() {
+     let dir = tempfile::tempdir().unwrap();
+     let path = dir.path().join("IMG_0049.HEIC");
+     std::fs::write(&path, vec![1; 1234]).unwrap();
+-    let (offer, _, _) = prepare(&[path], Compressor::Gzip).unwrap();
++    let offer = Share::new(&[path]).unwrap().offer;
+     let request = ask_request(
+         &Config::new("Test", "486ac2a94ac6"),
+         "A3F34E01-0000-4000-8000-000000000001",

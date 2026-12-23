@@ -8,6 +8,7 @@
 
 #include "lvgl.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -22,6 +23,9 @@ namespace net {
 // package (pinned by SHA-256) and installs it, lets this user turn the radio
 // on, and gives the USB Wi-Fi adapter a fixed name for Owly to use. Parts that
 // are already there are left alone, so running it again is safe.
+//
+// The same script updates a package older than the one it installs: after an
+// update of the app itself, the radio works but is the previous one.
 //
 // Stages: Idle -> Confirm -> (Password) -> Running -> Failed | Idle.
 // A successful run returns to Idle and asks the daemon to try the radio again.
@@ -49,6 +53,11 @@ public:
     void cancel();   // back to Idle (not while Running)
 
     static bool owly_installed();
+
+    // Asks dpkg, in the background, whether the installed package is older than
+    // the script's. outdated() is false until it has answered.
+    void check_installed();
+    bool outdated() const { return outdated_->load(); }
     static Sudo probe_sudo();
 
 private:
@@ -67,6 +76,8 @@ private:
     std::string detail_;
     std::string error_;
     bool bad_password_{false};
+    // Shared with the thread that finds out, which may outlive this.
+    std::shared_ptr<std::atomic<bool>> outdated_{std::make_shared<std::atomic<bool>>(false)};
     std::shared_ptr<Job> job_;
     lv_timer_t* timer_{nullptr};
     lv_subject_t revision_{};

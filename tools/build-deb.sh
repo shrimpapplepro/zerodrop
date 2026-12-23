@@ -9,9 +9,11 @@ set -euo pipefail
 : "${BUILD_HOST:?set BUILD_HOST=user@host}"
 DIR="${BUILD_DIR:-zerodrop-build}"
 cd "$(dirname "$0")/.."
+tools/get-owly.sh
 ssh -o BatchMode=yes "$BUILD_HOST" "mkdir -p '$DIR'"
 rsync -a --delete --exclude /build/ --exclude /.cache/ --exclude .git/ --exclude /daemon/target/ \
-    --exclude /dist/ --exclude .DS_Store ./ "$BUILD_HOST:$DIR/"
+    --exclude /dist/ --exclude .DS_Store --exclude /owly/out/ \
+    --exclude /owly/source/target/ ./ "$BUILD_HOST:$DIR/"
 # The daemon and the UI don't need each other until packaging.
 ssh -o BatchMode=yes "$BUILD_HOST" "cd '$DIR' && bash -s" <<'REMOTE'
 set -euo pipefail

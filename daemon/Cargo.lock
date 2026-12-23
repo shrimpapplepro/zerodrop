@@ -564,7 +564,6 @@ dependencies = [
 [[package]]
 name = "owly-airdrop"
 version = "0.5.0"
-source = "git+https://github.com/t4t5/owly?rev=b611c3024924cf9fa20a048dfeaaafd3ce1e39c2#b611c3024924cf9fa20a048dfeaaafd3ce1e39c2"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -582,7 +581,6 @@ dependencies = [
 [[package]]
 name = "owly-awdl"
 version = "0.5.0"
-source = "git+https://github.com/t4t5/owly?rev=b611c3024924cf9fa20a048dfeaaafd3ce1e39c2#b611c3024924cf9fa20a048dfeaaafd3ce1e39c2"
 
 [[package]]
 name = "p256"
@@ -1371,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "zerodrop-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "gethostname",

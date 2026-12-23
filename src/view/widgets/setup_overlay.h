@@ -18,8 +18,9 @@ namespace view::widgets {
 
 // The first-run card: asks before installing Owly, takes the sudo password,
 // shows progress (net::Setup does the work). It opens by itself the first
-// time the daemon says the radio isn't set up, and again with Enter on the
-// Receive or Send tab. While it is open it owns the keys; otherwise they go on
+// time the daemon says the radio isn't set up, or that it's up while Owly is
+// older than this version of the app installs, and again with Enter on the
+// Receive or Send tab if it isn't set up. While it is open it owns the keys; otherwise they go on
 // to the transfer card.
 class SetupOverlay {
 public:
@@ -49,6 +50,7 @@ private:
     lv_obj_t* note_{nullptr};
     lv_obj_t* hint_{nullptr};
     bool offered_{false};
+    bool updating_{false}; // the radio already worked when the card opened
     bool typing_{false};
 };
 

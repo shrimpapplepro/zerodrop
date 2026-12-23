@@ -52,6 +52,14 @@ run 7-keeps-own-config debian:trixie-slim "$get python3 curl ca-certificates >/d
 run 8-country-of-the-device debian:trixie-slim "$get python3 curl ca-certificates >/dev/null 2>&1; $serve
      printf '#!/bin/sh\necho AE\n' > /usr/bin/raspi-config; printf '#!/bin/sh\necho country US: DFS-FCC\n' > /usr/sbin/iw; chmod +x /usr/bin/raspi-config /usr/sbin/iw
      sh /t/setup.sh pi; echo exit=\$?; show" &
+old='curl -fsSLo /tmp/old.deb https://github.com/shrimpapplepro/zerodrop/releases/download/owly-0.5.0-1/owly_0.5.0-1_arm64.deb'
+restarts='printf "#!/bin/sh\necho RESULT systemctl \$*\n" > /usr/bin/systemctl; chmod +x /usr/bin/systemctl'
+run 9-updates-the-old-owly debian:trixie-slim "$get python3 curl ca-certificates >/dev/null 2>&1; $serve
+     $old && apt-get -qq install -y --no-install-recommends /tmp/old.deb >/dev/null 2>&1; dpkg-query -W -f='RESULT before \${Version}\n' owly; $restarts
+     sh /t/setup.sh pi; echo exit=\$?; dpkg-query -W -f='RESULT after \${Version}\n' owly; show" &
+run 10-keeps-a-newer-owly debian:trixie-slim "$get python3 curl ca-certificates >/dev/null 2>&1; $serve
+     mkdir -p /tmp/p/DEBIAN /etc/polkit-1/rules.d; printf 'Package: owly\nVersion: 0.5.1-1\nArchitecture: arm64\nMaintainer: x\nDescription: x\n' > /tmp/p/DEBIAN/control; dpkg-deb -b /tmp/p /tmp/new.deb >/dev/null; dpkg -i /tmp/new.deb >/dev/null; $restarts
+     sh /t/setup.sh pi; echo exit=\$?; dpkg-query -W -f='RESULT after \${Version}\n' owly; show" &
 wait
 for f in "$dir"/out/*.log; do
     echo "== $(basename "$f" .log)"

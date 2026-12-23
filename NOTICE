@@ -4,11 +4,12 @@ Copyright 2026 ZeroDrop contributors. MIT license.
 daemon/ is built on Owly (https://github.com/t4t5/owly, commit
 b611c3024924cf9fa20a048dfeaaafd3ce1e39c2), Copyright (c) 2026 T4T5, MIT license
 (licenses/owly.txt).
-Its crates owly-airdrop and owly-awdl are fetched by cargo and used unmodified;
-daemon/src/bluez.rs is copied from its owly-cli crate. The radio itself is run by
-Owly's service, owlyd, from the separate `owly` package, which is not part of this
-one. The arm64 build that ZeroDrop offers to download is made from Owly's unmodified
-source at the same commit.
+Its crates owly-airdrop and owly-awdl are used with the changes in owly/patches,
+which are ZeroDrop's, under the same license; daemon/src/bluez.rs is copied from its
+owly-cli crate. The radio itself is run by Owly's service, owlyd, from the separate
+`owly` package, which is not part of this one. The arm64 build that ZeroDrop offers to
+download is made from the same commit with the same changes. Owly's authors have not
+reviewed them: report problems with that build to ZeroDrop.
 
 The user interface began as ZeroSend, itself based on M5Stack's CardputerZero
 Template, Copyright 2026 M5Stack Technology CO LTD, MIT license.

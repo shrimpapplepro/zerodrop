@@ -1,0 +1,1252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 23 Dec 2026 18:19:26 +0800
+Subject: [PATCH] 80 MHz, A-MSDUs and BBR on the MT7612U
+
+A new driver setting, wide_tx_rate, puts the active monitor on all 80 MHz of
+its 5 GHz channel, announces VHT and two streams, and sends at that VHT rate to
+peers that receive it and are heard at -55 dBm or more. The others get tx_rate
+as before.
+
+tx_amsdu becomes a driver setting that radio.toml overrides, and tcp_congestion
+is new: unicast sent once loses 3 to 7 frames in 100, which cubic takes for a
+full link.
+---
+ README.md                                |   3 +-
+ crates/owly-awdl/src/node.rs             |  30 +++++-
+ crates/owly-awdl/src/peer.rs             |   7 +-
+ crates/owly-awdl/src/rate.rs             |  78 +++++++++++++++-
+ crates/owly-awdl/src/tlv.rs              | 113 ++++++++++++++++++++++-
+ crates/owly-awdl/tests/node.rs           |  51 +++++++++-
+ crates/owly-radio/drivers.toml           |  16 +++-
+ crates/owly-radio/src/capture.rs         |   1 +
+ crates/owly-radio/src/config.rs          |  54 +++++++++--
+ crates/owly-radio/src/injection/mod.rs   |  18 +++-
+ crates/owly-radio/src/injection/setup.rs |  28 +++++-
+ crates/owly-radio/src/native.rs          |   2 +-
+ crates/owly-radio/src/nl80211.rs         |  16 ++++
+ crates/owly-radio/src/quirks.rs          |  27 ++++++
+ crates/owly-radio/src/radiotap.rs        |  13 +++
+ crates/owly-radio/src/rtnl.rs            |  46 ++++++++-
+ crates/owly-radio/src/sys.rs             |  12 +++
+ crates/owly-radio/tests/hwsim.rs         |   3 +-
+ crates/owly-radio/tests/injection.rs     |  62 ++++++++++++-
+ crates/owly-radio/tests/rtnl.rs          |  12 +++
+ 20 files changed, 559 insertions(+), 33 deletions(-)
+
+diff --git a/README.md b/README.md
+index a994c9f..decdaf1 100644
+--- a/README.md
++++ b/README.md
+@@ -197,8 +197,9 @@ country = "DE"           # exclusive modes: the regulatory domain to ask for, el
+ channels = [6]           # exclusive modes: overrides the driver's channel order
+ aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
+ tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
++wide_tx_rate = "vht4x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
+ hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+-tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
++tx_amsdu = true          # overrides the driver's: send unicast as A-MSDUs where the peer takes them
+ ```
+ 
+ What Owly does on each Wi-Fi driver comes from [`crates/owly-radio/drivers.toml`](crates/owly-radio/drivers.toml). `/etc/owly/drivers.toml`, in the same format, is read over it, so you can try settings for a new card without rebuilding.
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index 363cff8..a467c57 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -19,7 +19,7 @@ use crate::ip::Ipv6Packet;
+ use crate::peer::{Peer, PeerInfo};
+ use crate::rate::TxRate;
+ use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
+-use crate::tlv::{self, Advert, HtCapabilities, Own};
++use crate::tlv::{self, Advert, HtCapabilities, Own, VhtCapabilities};
+ use crate::{MacAddr, TU, Time};
+ 
+ /// What a node is given.
+@@ -111,6 +111,10 @@ pub struct Config {
+     pub accept_addba: bool,
+     /// Send unicast packets to one peer as A-MSDUs, up to the peer's limit.
+     pub amsdu: bool,
++    /// Set when the radio is on the whole 80 MHz channel its opclass names,
++    /// not on 20 MHz of it: announces VHT, and sends at this rate to peers
++    /// that receive it and are near enough, at `rate` to the others.
++    pub wide_rate: Option<TxRate>,
+     /// The largest frame the radio takes, MAC header included.
+     pub max_frame: usize,
+     /// Peers heard more weakly than this, in dBm, aren't taken on; known
+@@ -138,6 +142,7 @@ impl Config {
+             no_ack,
+             accept_addba: false,
+             amsdu: false,
++            wide_rate: None,
+             max_frame: 2304,
+             rssi_threshold: Some(-65),
+             neighbour_echo: true,
+@@ -214,6 +219,9 @@ const GATHER_US: u64 = 2_000;
+ /// a reply on its own goes at once.
+ const GATHER_RECENT_US: u64 = 5_000;
+ 
++/// A peer heard at this many dBm or more gets the wide rate.
++const WIDE_RSSI: i8 = -55;
++
+ struct Queued {
+     packet: Ipv6Packet,
+     at: Time,
+@@ -705,7 +713,11 @@ impl Node {
+             psf_interval_tu: PSF_INTERVAL_TU,
+             sequence: &self.sequence,
+             election: &self.election,
+-            ht: Some(HT),
++            ht: Some(match self.cfg.wide_rate {
++                Some(_) => HtCapabilities::TWO_STREAMS,
++                None => HT,
++            }),
++            vht: self.cfg.wide_rate.map(|_| VhtCapabilities::TWO_STREAMS),
+         };
+         let mif = subtype == frame::subtype::MIF;
+         let bytes = frame::action_frame(self.cfg.addr, seq, subtype, now.micros() as u32, |out| {
+@@ -801,6 +813,18 @@ impl Node {
+         }
+     }
+ 
++    /// The rate for data to `peer`. Four times the width takes four times the
++    /// signal, and nothing here notices frames that don't arrive, so a peer
++    /// gets the wide rate only while it's heard well.
++    fn rate_to(&self, peer: &Peer) -> TxRate {
++        let near = peer.rssi.is_some_and(|r| r >= WIDE_RSSI);
++        self.cfg
++            .wide_rate
++            .filter(|_| near)
++            .and_then(|r| r.for_vht_peer(peer.vht.as_ref()?))
++            .unwrap_or_else(|| self.cfg.rate.for_peer(peer.ht.as_ref()))
++    }
++
+     /// The most an A-MSDU to `peer` may carry; `None` when it gets plain
+     /// frames.
+     fn amsdu_limit(&self, peer: &Peer) -> Option<usize> {
+@@ -861,7 +885,7 @@ impl Node {
+                 continue;
+             }
+             let peer = &self.peers[&dst];
+-            let rate = self.cfg.rate.for_peer(peer.ht.as_ref());
++            let rate = self.rate_to(peer);
+             let mut batch = Vec::from([q]);
+             if let Some(limit) = self.amsdu_limit(peer) {
+                 let mut len = frame::amsdu_subframe_len(batch[0].packet.data.len());
+diff --git a/crates/owly-awdl/src/peer.rs b/crates/owly-awdl/src/peer.rs
+index 7447ca7..a18aa36 100644
+--- a/crates/owly-awdl/src/peer.rs
++++ b/crates/owly-awdl/src/peer.rs
+@@ -4,7 +4,7 @@ use alloc::string::String;
+ 
+ use crate::channel::Sequence;
+ use crate::election::Election;
+-use crate::tlv::{Advert, HtCapabilities};
++use crate::tlv::{Advert, HtCapabilities, VhtCapabilities};
+ use crate::{MacAddr, Time};
+ 
+ /// An AWDL peer, as heard.
+@@ -24,6 +24,7 @@ pub struct Peer {
+     /// How far its AW schedule is ahead of ours, in µs.
+     pub sync_offset_us: Option<i64>,
+     pub ht: Option<HtCapabilities>,
++    pub vht: Option<VhtCapabilities>,
+     /// Its station address on its infrastructure network.
+     pub infra: Option<MacAddr>,
+     /// Whether it has sent a MIF.
+@@ -58,6 +59,7 @@ impl Peer {
+             sequence: None,
+             sync_offset_us: None,
+             ht: None,
++            vht: None,
+             infra: None,
+             mif: false,
+             v2: false,
+@@ -91,6 +93,9 @@ impl Peer {
+         if let Some(ht) = a.ht {
+             self.ht = Some(ht);
+         }
++        if let Some(vht) = a.vht {
++            self.vht = Some(vht);
++        }
+         if let Some(infra) = a.data_path.and_then(|d| d.infra) {
+             self.infra = Some(infra);
+         }
+diff --git a/crates/owly-awdl/src/rate.rs b/crates/owly-awdl/src/rate.rs
+index cff1033..9929526 100644
+--- a/crates/owly-awdl/src/rate.rs
++++ b/crates/owly-awdl/src/rate.rs
+@@ -9,7 +9,7 @@
+ 
+ use core::fmt;
+ 
+-use crate::tlv::HtCapabilities;
++use crate::tlv::{HtCapabilities, VhtCapabilities};
+ 
+ /// A rate for one frame.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+@@ -18,6 +18,8 @@ pub enum TxRate {
+     Legacy(u8),
+     /// An HT MCS on 20 MHz.
+     Ht { mcs: u8, sgi: bool },
++    /// A VHT MCS on 80 MHz, on this many spatial streams.
++    Vht { mcs: u8, streams: u8, sgi: bool },
+ }
+ 
+ impl TxRate {
+@@ -25,8 +27,20 @@ impl TxRate {
+     pub const BASIC: TxRate = TxRate::Legacy(24);
+ 
+     /// Parses a rate: `12` (Mbit/s, one of 6, 9, 12, 18, 24, 36, 48,
+-    /// 54), `mcs7` or `mcs7-sgi` (MCS 0–15).
++    /// 54), `mcs7` or `mcs7-sgi` (MCS 0–15), `vht4x2` or `vht4x2-sgi` (VHT
++    /// MCS 0–9 on one or two spatial streams).
+     pub fn parse(s: &str) -> Option<TxRate> {
++        if let Some(rest) = s.strip_prefix("vht") {
++            let (rest, sgi) = match rest.strip_suffix("-sgi") {
++                Some(n) => (n, true),
++                None => (rest, false),
++            };
++            let (mcs, streams) = match rest.as_bytes() {
++                [m @ b'0'..=b'9', b'x', n @ b'1'..=b'2'] => (m - b'0', n - b'0'),
++                _ => return None,
++            };
++            return Some(TxRate::Vht { mcs, streams, sgi });
++        }
+         if let Some(rest) = s.strip_prefix("mcs") {
+             let (n, sgi) = match rest.strip_suffix("-sgi") {
+                 Some(n) => (n, true),
+@@ -41,7 +55,21 @@ impl TxRate {
+             .then_some(TxRate::Legacy(mbps * 2))
+     }
+ 
+-    /// The rate to use towards a peer with these HT capabilities (or none).
++    /// The rate to use towards a peer on an 80 MHz channel with these VHT
++    /// capabilities; `None` when it's not a VHT rate the peer receives.
++    pub fn for_vht_peer(self, peer: &VhtCapabilities) -> Option<TxRate> {
++        match self {
++            TxRate::Vht { mcs, streams, sgi } if peer.receives(mcs, streams) => Some(TxRate::Vht {
++                mcs,
++                streams,
++                sgi: sgi && peer.sgi80(),
++            }),
++            _ => None,
++        }
++    }
++
++    /// The rate to use towards a peer with these HT capabilities (or none),
++    /// on 20 MHz.
+     pub fn for_peer(self, peer: Option<&HtCapabilities>) -> TxRate {
+         match (self, peer) {
+             (TxRate::Legacy(_), _) => self,
+@@ -51,7 +79,7 @@ impl TxRate {
+                     sgi: sgi && ht.sgi20(),
+                 }
+             }
+-            (TxRate::Ht { .. }, _) => TxRate::BASIC,
++            (TxRate::Ht { .. } | TxRate::Vht { .. }, _) => TxRate::BASIC,
+         }
+     }
+ }
+@@ -61,6 +89,14 @@ impl fmt::Display for TxRate {
+         match *self {
+             TxRate::Legacy(r) if r % 2 == 0 => write!(f, "{} Mbit/s", r / 2),
+             TxRate::Legacy(r) => write!(f, "{}.5 Mbit/s", r / 2),
++            TxRate::Vht { mcs, streams, sgi } => {
++                write!(f, "80 MHz VHT MCS {mcs} on {streams} streams")?;
++                if sgi {
++                    f.write_str(", short GI")
++                } else {
++                    Ok(())
++                }
++            }
+             TxRate::Ht { mcs, sgi } => {
+                 write!(f, "HT MCS {mcs}")?;
+                 if sgi {
+@@ -94,6 +130,40 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn vht_only_to_peers_that_receive_it() {
++        let rate = TxRate::parse("vht9x2-sgi").unwrap();
++        assert_eq!(
++            rate,
++            TxRate::Vht {
++                mcs: 9,
++                streams: 2,
++                sgi: true
++            }
++        );
++        for bad in ["vht", "vht7", "vht10x2", "vht7x3", "vht7x0", "vhtx2"] {
++            assert_eq!(TxRate::parse(bad), None, "{bad}");
++        }
++        let vht = VhtCapabilities::TWO_STREAMS;
++        assert_eq!(rate.for_vht_peer(&vht), Some(rate));
++        let one_stream = VhtCapabilities {
++            rx_mcs: 0xfffe,
++            ..vht
++        };
++        assert_eq!(rate.for_vht_peer(&one_stream), None);
++        let no_sgi = VhtCapabilities { info: 0, ..vht };
++        let long = TxRate::Vht {
++            mcs: 9,
++            streams: 2,
++            sgi: false,
++        };
++        assert_eq!(rate.for_vht_peer(&no_sgi), Some(long));
++        assert_eq!(TxRate::BASIC.for_vht_peer(&vht), None);
++        // Never on 20 MHz.
++        let ht = HtCapabilities::TWO_STREAMS;
++        assert_eq!(rate.for_peer(Some(&ht)), TxRate::BASIC);
++    }
++
+     #[test]
+     fn ht_only_to_peers_that_receive_it() {
+         let ht = TxRate::Ht { mcs: 7, sgi: true };
+diff --git a/crates/owly-awdl/src/tlv.rs b/crates/owly-awdl/src/tlv.rs
+index 03695f8..5564ad7 100644
+--- a/crates/owly-awdl/src/tlv.rs
++++ b/crates/owly-awdl/src/tlv.rs
+@@ -167,6 +167,58 @@ impl ElectionParams {
+     }
+ }
+ 
++/// The VHT Capabilities element an 802.11 container TLV (17) carries, as an
++/// iPhone sends it: what it receives on an 80 MHz channel.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct VhtCapabilities {
++    pub info: u32,
++    /// Two bits for each count of spatial streams: up to MCS 7, 8 or 9, or
++    /// 3 for none.
++    pub rx_mcs: u16,
++}
++
++impl VhtCapabilities {
++    /// The element's ID and length.
++    const ELEMENT: [u8; 2] = [0xbf, 12];
++    /// Two streams up to MCS 9 at 80 MHz, short guard interval and LDPC,
++    /// A-MPDUs up to 64 kB: what a node on a wide channel announces.
++    pub const TWO_STREAMS: VhtCapabilities = VhtCapabilities {
++        info: 0x0180_01b0,
++        rx_mcs: 0xfffa,
++    };
++
++    /// The element among those of a container TLV, if it's there.
++    pub fn find(container: &[u8]) -> Option<VhtCapabilities> {
++        let mut rest = container;
++        while let [id, len, tail @ ..] = rest {
++            let body = tail.get(..*len as usize)?;
++            if [*id, *len] == Self::ELEMENT {
++                let b = Bytes(body);
++                return Some(VhtCapabilities {
++                    info: b.le32(0).ok()?,
++                    rx_mcs: b.le16(4).ok()?,
++                });
++            }
++            rest = &tail[body.len()..];
++        }
++        None
++    }
++
++    /// Whether it receives `mcs` on `streams` spatial streams.
++    pub fn receives(&self, mcs: u8, streams: u8) -> bool {
++        let top = match (1..=8).contains(&streams) {
++            true => self.rx_mcs >> (2 * (streams - 1)) & 3,
++            false => 3,
++        };
++        top < 3 && u16::from(mcs) <= 7 + top
++    }
++
++    /// Short guard interval at 80 MHz.
++    pub fn sgi80(&self) -> bool {
++        self.info & 0x20 != 0
++    }
++}
++
+ /// The HT Capabilities TLV (7): two reserved bytes, the HT capability
+ /// word, the A-MPDU parameters, the RX MCS mask, two reserved bytes.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -185,6 +237,14 @@ impl HtCapabilities {
+         rx_mcs: 0xff,
+     };
+ 
++    /// Two streams, LDPC and short guard interval at 20 MHz too: what a node
++    /// on a wide channel announces.
++    pub const TWO_STREAMS: HtCapabilities = HtCapabilities {
++        capabilities: 0x11ef,
++        ampdu_params: 0x1b,
++        rx_mcs: 0xffff,
++    };
++
+     /// The mask may be longer than one byte; bits past MCS 31 are
+     /// dropped.
+     pub fn parse(value: &[u8]) -> Result<HtCapabilities, Error> {
+@@ -299,6 +359,7 @@ pub struct Advert {
+     /// Version, device class.
+     pub version: Option<(u8, u8)>,
+     pub ht: Option<HtCapabilities>,
++    pub vht: Option<VhtCapabilities>,
+     pub data_path: Option<DataPathState>,
+ }
+ 
+@@ -325,6 +386,7 @@ impl Advert {
+                 kind::ARPA => a.name = Some(parse_arpa(value)?),
+                 kind::VERSION => a.version = Some(parse_version(value)?),
+                 kind::HT_CAPABILITIES => a.ht = Some(HtCapabilities::parse(value)?),
++                kind::IEEE80211_CONTAINER => a.vht = VhtCapabilities::find(value).or(a.vht),
+                 kind::DATA_PATH_STATE => a.data_path = Some(DataPathState::parse(value)?),
+                 // The sync tree's layout isn't known (docs/open-questions.md,
+                 // item 11) and the election doesn't need it; the rest carry
+@@ -352,6 +414,7 @@ pub struct Own<'a> {
+     pub sequence: &'a Sequence,
+     pub election: &'a crate::election::Election,
+     pub ht: Option<HtCapabilities>,
++    pub vht: Option<VhtCapabilities>,
+ }
+ 
+ fn tlv(out: &mut Vec<u8>, kind: u8, value: impl FnOnce(&mut Vec<u8>)) {
+@@ -446,7 +509,25 @@ pub fn put_ht_capabilities(out: &mut Vec<u8>, ht: &HtCapabilities) {
+         v.le16(ht.capabilities);
+         v.u8(ht.ampdu_params);
+         v.u8(ht.rx_mcs as u8);
+-        v.le16(0);
++        if ht.rx_mcs > 0xff {
++            // As an iPhone writes more than one stream: the whole MCS set.
++            v.u8((ht.rx_mcs >> 8) as u8);
++            v.extend_from_slice(&[0; 13]);
++        } else {
++            v.le16(0);
++        }
++    });
++}
++
++pub fn put_vht_capabilities(out: &mut Vec<u8>, vht: &VhtCapabilities) {
++    tlv(out, kind::IEEE80211_CONTAINER, |v| {
++        v.extend_from_slice(&VhtCapabilities::ELEMENT);
++        v.le32(vht.info);
++        // The same both ways, with no highest rate given.
++        for _ in 0..2 {
++            v.le16(vht.rx_mcs);
++            v.le16(0);
++        }
+     });
+ }
+ 
+@@ -499,6 +580,9 @@ pub fn put_all(out: &mut Vec<u8>, own: &Own, mif: bool) {
+     if let Some(ht) = &own.ht {
+         put_ht_capabilities(out, ht);
+     }
++    if let Some(vht) = &own.vht {
++        put_vht_capabilities(out, vht);
++    }
+     if mif {
+         put_arpa(out, own.name);
+     }
+@@ -533,12 +617,39 @@ mod tests {
+             sequence: &seq,
+             election: &e,
+             ht: Some(HtCapabilities::ONE_STREAM),
++            vht: None,
+         };
+         let mut out = Vec::new();
+         put_all(&mut out, &own, mif);
+         out
+     }
+ 
++    #[test]
++    fn an_iphones_vht_element_and_ours() {
++        // An iPhone's, iOS 26.
++        let theirs = [
++            0xbf, 0x0c, 0x76, 0xf0, 0xb1, 0x13, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0x20,
++        ];
++        let vht = VhtCapabilities::find(&theirs).unwrap();
++        assert!(vht.receives(9, 1) && vht.receives(9, 2) && vht.sgi80());
++        assert!(!vht.receives(0, 3) && !vht.receives(10, 2) && !vht.receives(0, 0));
++        // Behind another element, cut short, or not there.
++        let mut second = vec![1, 2, 3, 4];
++        second.extend(theirs);
++        assert_eq!(VhtCapabilities::find(&second), Some(vht));
++        assert_eq!(VhtCapabilities::find(&theirs[..9]), None);
++        assert_eq!(VhtCapabilities::find(&[]), None);
++
++        let mut out = Vec::new();
++        put_ht_capabilities(&mut out, &HtCapabilities::TWO_STREAMS);
++        put_vht_capabilities(&mut out, &VhtCapabilities::TWO_STREAMS);
++        let a = Advert::parse(&out).unwrap();
++        assert_eq!(a.ht, Some(HtCapabilities::TWO_STREAMS));
++        assert_eq!(a.vht, Some(VhtCapabilities::TWO_STREAMS));
++        let sizes: Vec<usize> = tlvs(&out).map(|t| t.unwrap().value.len()).collect();
++        assert_eq!(sizes, [20, 14], "as long as an iPhone's");
++    }
++
+     // spec: AWDL-4
+     #[test]
+     fn our_tlvs_parse_back() {
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 475700e..0ef737f 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -6,10 +6,10 @@ use owly_awdl::channel::{Encoding, SLOTS};
+ use owly_awdl::election::Election;
+ use owly_awdl::frame::{self, subtype};
+ use owly_awdl::sync::{SLOT_US, UNICAST_GUARD_US};
+-use owly_awdl::tlv::{self, HtCapabilities, Own};
++use owly_awdl::tlv::{self, HtCapabilities, Own, VhtCapabilities};
+ use owly_awdl::{
+     Action, Channel, Config, Input, Ipv6Packet, MacAddr, Node, Presence, RadioConstraints,
+-    Sequence, TU, Time,
++    Sequence, TU, Time, TxRate,
+ };
+ 
+ const US: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
+@@ -63,6 +63,7 @@ fn frame_from(
+         sequence,
+         election: &e,
+         ht: Some(HtCapabilities::ONE_STREAM),
++        vht: None,
+     };
+     frame::action_frame(mac, 1, kind, 0, |out| {
+         tlv::put_all(out, &own, kind == subtype::MIF)
+@@ -627,3 +628,49 @@ fn without_amsdus_no_packet_waits() {
+         assert_eq!(unicast(&a), 1);
+     }
+ }
++
++#[test]
++fn only_a_near_peer_on_80_mhz_gets_the_wide_rate() {
++    let wide = TxRate::parse("vht4x2").unwrap();
++    let narrow = TxRate::parse("mcs4").unwrap();
++    let mut vht = Vec::new();
++    tlv::put_vht_capabilities(&mut vht, &VhtCapabilities::TWO_STREAMS);
++    for (wide_rate, announced, rssi, want) in [
++        (Some(wide), true, -40, wide),
++        (Some(wide), true, -55, wide),
++        (Some(wide), true, -56, narrow),
++        (Some(wide), false, -40, narrow),
++        (None, true, -40, narrow),
++    ] {
++        let radio = RadioConstraints {
++            channel: Channel(149),
++            presence: Presence::Fixed,
++        };
++        let mut cfg = Config::new(US, "owly", radio);
++        cfg.rate = narrow;
++        cfg.wide_rate = wide_rate;
++        let mut n = Node::new(cfg, START);
++        let s = seq([149; SLOTS]);
++        let t = meet(&mut n, &s);
++        let mut bytes = phone_frame(subtype::MIF, &s, 400 + 4 * 14, 64);
++        if announced {
++            bytes.extend(&vht);
++        }
++        n.handle(Input::Frame {
++            rx_time: t,
++            rssi: Some(rssi),
++            bytes: &bytes,
++        })
++        .for_each(drop);
++        let a = host_sends(&mut n, t.plus(20_000), 1);
++        let to_phone = transmits(&a).into_iter().find(|f| f.to == PHONE);
++        assert_eq!(to_phone.unwrap().rate, want, "{announced} at {rssi} dBm");
++
++        // Ours says so too, as an 802.11 container TLV.
++        let a = tick(&mut n, t.plus(400_000));
++        let says = transmits(&a)
++            .iter()
++            .any(|f| f.bytes.windows(vht.len()).any(|w| w == vht));
++        assert_eq!(says, wide_rate.is_some());
++    }
++}
+diff --git a/crates/owly-radio/drivers.toml b/crates/owly-radio/drivers.toml
+index ecb7b11..8802f5d 100644
+--- a/crates/owly-radio/drivers.toml
++++ b/crates/owly-radio/drivers.toml
+@@ -41,6 +41,17 @@
+ #   tx_rate      the data frame rate, as radio.toml's tx_rate takes it, which
+ #                overrides it (default: owly-awdl's basic rate, 12 Mbit/s).
+ #                Fixed: it doesn't fall back for a peer too far away for it
++#   wide_tx_rate active-monitor mode: use all 80 MHz of a 5 GHz channel, and
++#                send at this rate to peers that receive it and are heard at
++#                -55 dBm or more, as radio.toml's wide_tx_rate takes it, which
++#                overrides it. Peers further away get tx_rate (default: 20 MHz)
++#   tx_amsdu     send unicast as A-MSDUs, where the peer takes them, which
++#                radio.toml's tx_amsdu overrides. The card has to inject
++#                frames of nearly 8 kB (default false)
++#   tcp_congestion
++#                the TCP congestion control for awdl0, where the kernel has
++#                it (default: the system's). Unicast sent once loses a few
++#                frames in a hundred, which cubic takes for a full link
+ #   supports_tx_ldpc
+ #                the driver can LDPC-encode injected frames, for owly-awdl's
+ #                rate selection (not used yet)
+@@ -85,7 +96,10 @@ channels = [149, 44, 6]
+ rx_ampdu = true
+ supports_tx_ldpc = true
+ tx_rate = "mcs4"
+-notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer."
++wide_tx_rate = "vht4x2"
++tx_amsdu = true
++tcp_congestion = "bbr"
++notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer. On all 80 MHz at VHT MCS 4 on two streams, with A-MSDUs and BBR, side by side with an iPhone (iOS 26): 120 MB sent in 13.5 s instead of about 86 s, and received at 8.6 MB/s instead of 2.5. MCS 9 there lost a fifth of the frames, and waiting for ACKs cost a third of the speed."
+ 
+ [drivers.iwlwifi]
+ status = "tested"
+diff --git a/crates/owly-radio/src/capture.rs b/crates/owly-radio/src/capture.rs
+index 593e9c3..a15ee09 100644
+--- a/crates/owly-radio/src/capture.rs
++++ b/crates/owly-radio/src/capture.rs
+@@ -304,6 +304,7 @@ mod tests {
+             sequence: &seq,
+             election: &e,
+             ht: None,
++            vht: None,
+         };
+         frame::action_frame(from, 0, frame::subtype::MIF, 0, |o| {
+             put_all(o, &own, true);
+diff --git a/crates/owly-radio/src/config.rs b/crates/owly-radio/src/config.rs
+index 0f5b444..6ac5c3c 100644
+--- a/crates/owly-radio/src/config.rs
++++ b/crates/owly-radio/src/config.rs
+@@ -8,8 +8,9 @@
+ //! channels = [6]           # exclusive modes: overrides the driver's channel order
+ //! aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
+ //! tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
++//! wide_tx_rate = "vht4x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
+ //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+-//! tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
++//! tx_amsdu = true          # overrides the driver's: send unicast as A-MSDUs where the peer takes them
+ //! ```
+ //!
+ //! `country` matters where the kernel's regulatory domain is the world's
+@@ -42,8 +43,8 @@ pub struct Config {
+     pub aggregation: Option<bool>,
+     pub tx_rate: Option<String>,
+     pub hostapd: Option<PathBuf>,
+-    #[serde(default)]
+-    pub tx_amsdu: bool,
++    pub tx_amsdu: Option<bool>,
++    pub wide_tx_rate: Option<String>,
+ }
+ 
+ impl Config {
+@@ -74,6 +75,12 @@ impl Config {
+             .map(parse_tx_rate)
+             .transpose()
+             .map_err(|e| format!("{CONFIG}: {e}"))?;
++        let wide_tx_rate = self
++            .wide_tx_rate
++            .as_deref()
++            .map(parse_wide_tx_rate)
++            .transpose()
++            .map_err(|e| format!("{CONFIG}: {e}"))?;
+         if let Some(c) = self
+             .channels
+             .iter()
+@@ -93,6 +100,7 @@ impl Config {
+             aggregation: self.aggregation,
+             tx_rate,
+             tx_amsdu: self.tx_amsdu,
++            wide_tx_rate,
+             hostapd: self.hostapd.unwrap_or_else(crate::injection::hostapd),
+             quirks: Quirks::load(Path::new(quirks::OVERRIDES))?,
+             run_dir,
+@@ -102,11 +110,25 @@ impl Config {
+ 
+ /// A `tx_rate`, as radio.toml and drivers.toml give it.
+ pub(crate) fn parse_tx_rate(r: &str) -> Result<TxRate, String> {
+-    TxRate::parse(r).ok_or_else(|| {
+-        format!(
+-            "tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
+-        )
+-    })
++    TxRate::parse(r)
++        .filter(|r| !matches!(r, TxRate::Vht { .. }))
++        .ok_or_else(|| {
++            format!(
++                "tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
++            )
++        })
++}
++
++/// A `wide_tx_rate`, as radio.toml and drivers.toml give it. `None` is
++/// `off`.
++pub(crate) fn parse_wide_tx_rate(r: &str) -> Result<Option<TxRate>, String> {
++    match TxRate::parse(r) {
++        Some(rate @ TxRate::Vht { .. }) => Ok(Some(rate)),
++        _ if r == "off" => Ok(None),
++        _ => Err(format!(
++            "wide_tx_rate is off, or vht0x1 to vht9x2 (the MCS and the spatial streams) with an optional -sgi, not {r:?}"
++        )),
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -158,6 +180,20 @@ mod tests {
+             tx_rate: Some("mcs20".into()),
+             ..Config::default()
+         };
+-        assert!(bad.settings(run).is_err());
++        assert!(bad.settings(run.clone()).is_err());
++        let bad = Config {
++            tx_rate: Some("vht4x2".into()),
++            ..Config::default()
++        };
++        assert!(bad.settings(run.clone()).is_err(), "not on 20 MHz");
++        let wide = |rate: &str| Config {
++            wide_tx_rate: Some(rate.into()),
++            ..Config::default()
++        };
++        let s = wide("off").settings(run.clone()).unwrap();
++        assert_eq!(s.wide_tx_rate, Some(None));
++        let s = wide("vht4x2").settings(run.clone()).unwrap();
++        assert_eq!(s.wide_tx_rate, Some(TxRate::parse("vht4x2")));
++        assert!(wide("mcs7").settings(run).is_err());
+     }
+ }
+diff --git a/crates/owly-radio/src/injection/mod.rs b/crates/owly-radio/src/injection/mod.rs
+index 831e3bc..c2468bc 100644
+--- a/crates/owly-radio/src/injection/mod.rs
++++ b/crates/owly-radio/src/injection/mod.rs
+@@ -94,8 +94,10 @@ pub struct Settings {
+     pub aggregation: Option<bool>,
+     /// The data frame rate.
+     pub tx_rate: Option<owly_awdl::TxRate>,
+-    /// Unicast as A-MSDUs, where the peer takes them.
+-    pub tx_amsdu: bool,
++    /// Overrides the quirks' `tx_amsdu`.
++    pub tx_amsdu: Option<bool>,
++    /// Overrides the quirks' `wide_tx_rate`; `Some(None)` keeps to 20 MHz.
++    pub wide_tx_rate: Option<Option<owly_awdl::TxRate>>,
+     pub hostapd: PathBuf,
+     pub quirks: Quirks,
+     pub run_dir: RunDir,
+@@ -257,7 +259,17 @@ impl Injection {
+         // NetworkManager is told to leave it alone, for installs without
+         // the package's device section.
+         let unmanage = ops.clone();
+-        let _ = tokio::task::spawn_blocking(move || unmanage.set_managed(AWDL_IFACE, false)).await;
++        let _ = tokio::task::spawn_blocking(move || {
++            unmanage.set_managed(AWDL_IFACE, false);
++            if let Some(name) = prepared.tcp_congestion
++                && let Err(e) = unmanage.set_congestion_control(AWDL_IFACE, &name)
++            {
++                tracing::info!(
++                    "{AWDL_IFACE} keeps the system's congestion control, not {name}: {e}"
++                );
++            }
++        })
++        .await;
+         let index = node.index();
+         let supervisor = tokio::spawn(supervise(
+             ops.clone(),
+diff --git a/crates/owly-radio/src/injection/setup.rs b/crates/owly-radio/src/injection/setup.rs
+index b9fcb15..87386e1 100644
+--- a/crates/owly-radio/src/injection/setup.rs
++++ b/crates/owly-radio/src/injection/setup.rs
+@@ -36,6 +36,8 @@ pub(crate) struct Prepared {
+     /// What to start owly-awdl with.
+     pub awdl: owly_awdl::Config,
+     pub announce: Announce,
++    /// The TCP congestion control for `awdl0`, if the driver has one.
++    pub tcp_congestion: Option<String>,
+     /// The hidden AP's hostapd, when the mode runs one.
+     pub hostapd: Option<Child>,
+     /// The ad-hoc cell, its frequency and how often to rejoin it, when the
+@@ -68,6 +70,7 @@ pub(crate) fn prepare(
+         settings,
+         journal,
+         station,
++        wide_rate: None,
+     };
+     let result = match s.station.quirk.mode {
+         Mode::Shared => s.shared(),
+@@ -86,6 +89,8 @@ struct Setup<'a> {
+     settings: &'a Settings,
+     journal: &'a mut Journal,
+     station: Station,
++    /// The data rate there, once the monitor took an 80 MHz channel.
++    wide_rate: Option<owly_awdl::TxRate>,
+ }
+ 
+ impl Setup<'_> {
+@@ -292,7 +297,8 @@ impl Setup<'_> {
+         let channel = social_channel(freq).expect("a social channel");
+         tracing::info!(
+             station = %name, driver = %self.station.driver, channel,
+-            "{mode} mode on channel {channel}"
++            "{mode} mode on channel {channel}{}",
++            if self.wide_rate.is_some() { ", 80 MHz wide" } else { "" }
+         );
+         // Our one channel in every slot, which is where we are, rather than
+         // only the slots the phone gives it, which move while the phone
+@@ -339,12 +345,17 @@ impl Setup<'_> {
+         if let Some(no_ack) = self.station.quirk.tx_noack {
+             awdl.no_ack = no_ack;
+         }
+-        awdl.amsdu = self.settings.tx_amsdu;
++        awdl.amsdu = self
++            .settings
++            .tx_amsdu
++            .unwrap_or(self.station.quirk.tx_amsdu);
++        awdl.wide_rate = self.wide_rate;
+         awdl.unicast_groups = self.station.quirk.unicast_groups;
+         Prepared {
+             mode,
+             awdl,
+             announce,
++            tcp_congestion: self.station.quirk.tcp_congestion.clone(),
+             hostapd,
+             rejoin: None,
+             beside: None,
+@@ -573,6 +584,10 @@ impl Setup<'_> {
+             .and_then(|()| ops.set_up(&name, true))
+             .map_err(|e| Error::no_radio(format!("Couldn't make {name} a monitor: {e}")))?;
+         self.monitor(Kind::Monitor { active: true }, mac)?;
++        // radio.toml's, else the driver's, which the table refused at load
++        // if it didn't parse.
++        let quirk_rate = self.station.quirk.wide_tx_rate().ok().flatten();
++        let wide_rate = self.settings.wide_tx_rate.unwrap_or(quirk_rate);
+         for &f in freqs {
+             // wpa_supplicant lets go of the station a moment after
+             // NetworkManager does, and makes it a station again as it goes.
+@@ -609,6 +624,15 @@ impl Setup<'_> {
+             });
+             match tuned {
+                 Ok(()) => {
++                    if let Some(rate) = wide_rate.filter(|_| f > 5000) {
++                        match ops.set_freq_80(MONITOR, f) {
++                            Ok(()) => self.wide_rate = Some(rate),
++                            Err(e) => {
++                                tracing::info!("{f} MHz stays 20 MHz wide: {e}");
++                                let _ = ops.set_freq(MONITOR, f);
++                            }
++                        }
++                    }
+                     if tries > 1 {
+                         tracing::info!("the active monitor tuned to {f} MHz after {tries} tries");
+                     }
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 02dac1c..10c8913 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -28,7 +28,7 @@ pub const TAP_MTU: u32 = 1450;
+ /// What the monitor interface asks for, so A-MSDUs fit.
+ pub const MONITOR_MTU: u32 = 8192;
+ /// The most a radiotap header of ours takes.
+-const RADIOTAP_MAX: usize = 16;
++const RADIOTAP_MAX: usize = 24;
+ 
+ /// A running node.
+ pub struct Native {
+diff --git a/crates/owly-radio/src/nl80211.rs b/crates/owly-radio/src/nl80211.rs
+index 5d957a9..d195bbb 100644
+--- a/crates/owly-radio/src/nl80211.rs
++++ b/crates/owly-radio/src/nl80211.rs
+@@ -71,6 +71,7 @@ const MNTR_FLAG_OTHER_BSS: u16 = 4;
+ const MNTR_FLAG_ACTIVE: u16 = 6;
+ const CHAN_HT20: u32 = 1;
+ const CHAN_WIDTH_20: u32 = 1;
++const CHAN_WIDTH_80: u32 = 3;
+ const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
+ const HIDDEN_SSID_NOT_IN_USE: u32 = 0;
+ const FEATURE_ACTIVE_MONITOR: u32 = 1 << 17;
+@@ -451,6 +452,21 @@ impl Nl80211 {
+         self.genl.request(CMD_SET_WIPHY, 0, &a).map(drop)
+     }
+ 
++    /// Tunes a monitor interface to the 80 MHz channel `freq` is part of, on
++    /// 5 GHz, with `freq` as its primary 20 MHz.
++    pub fn set_freq_80(&mut self, ifindex: u32, freq: u32) -> io::Result<()> {
++        // 36 to 64 and 100 to 144 are blocks of 80 MHz from 5170 and 5490
++        // MHz, 149 to 161 the one from 5735.
++        let start = if freq < 5735 { 5170 } else { 5735 };
++        let center = start + (freq - start) / 80 * 80 + 40;
++        let mut a = Attrs::new();
++        a.u32(ATTR_IFINDEX, ifindex)
++            .u32(ATTR_WIPHY_FREQ, freq)
++            .u32(ATTR_CHANNEL_WIDTH, CHAN_WIDTH_80)
++            .u32(ATTR_CENTER_FREQ1, center);
++        self.genl.request(CMD_SET_WIPHY, 0, &a).map(drop)
++    }
++
+     /// Joins (or starts) an HT20 ad-hoc cell on a fixed channel and BSSID.
+     pub fn join_ibss(
+         &mut self,
+diff --git a/crates/owly-radio/src/quirks.rs b/crates/owly-radio/src/quirks.rs
+index e5b1811..fb7486c 100644
+--- a/crates/owly-radio/src/quirks.rs
++++ b/crates/owly-radio/src/quirks.rs
+@@ -50,6 +50,20 @@ pub struct Quirk {
+     /// doesn't fall back for a peer too far away for it.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub tx_rate: Option<String>,
++    /// The data frame rate to peers near enough on the whole 80 MHz of a
++    /// 5 GHz channel, as radio.toml's `wide_tx_rate` takes it, which
++    /// overrides it. Unset, the radio is on 20 MHz of it. Active-monitor
++    /// mode only.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub wide_tx_rate: Option<String>,
++    /// Send unicast as A-MSDUs, where the peer takes them. Needs a card that
++    /// injects frames of nearly 8 kB.
++    #[serde(default)]
++    pub tx_amsdu: bool,
++    /// The TCP congestion control for `awdl0`, where the kernel has it.
++    /// Unset, the system's.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub tcp_congestion: Option<String>,
+     /// Send broadcast and multicast as unicast to each peer: the firmware
+     /// never sends group frames from the ad-hoc cell.
+     #[serde(default)]
+@@ -178,6 +192,7 @@ impl Quirk {
+             return Err("ibss_rejoin_secs must be greater than zero".into());
+         }
+         self.tx_rate()?;
++        self.wide_tx_rate()?;
+         Ok(())
+     }
+ 
+@@ -188,6 +203,13 @@ impl Quirk {
+             .map(crate::config::parse_tx_rate)
+             .transpose()
+     }
++
++    /// The driver's rate on an 80 MHz channel, if it uses one.
++    pub fn wide_tx_rate(&self) -> Result<Option<owly_awdl::TxRate>, String> {
++        self.wide_tx_rate
++            .as_deref()
++            .map_or(Ok(None), crate::config::parse_wide_tx_rate)
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -228,6 +250,9 @@ mod tests {
+         );
+         assert!(usb.rx_ampdu, "legacy turned -A on there");
+         assert_eq!(usb.tx_rate.as_deref(), Some("mcs4"));
++        assert_eq!(usb.wide_tx_rate.as_deref(), Some("vht4x2"));
++        assert!(usb.tx_amsdu);
++        assert_eq!(usb.tcp_congestion.as_deref(), Some("bbr"));
+         let (mt7921, _) = quirks.get("mt7921e", None);
+         assert_eq!(mt7921.mode, Mode::ActiveMonitor);
+         assert_eq!(mt7921.channels, [6]);
+@@ -322,5 +347,7 @@ mod tests {
+         assert!(Quirks::parse(&ok.replace("shared", "active-monitor")).is_ok());
+         assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs4\"\n")).is_ok());
+         assert!(Quirks::parse(&format!("{ok}tx_rate = \"mcs16\"\n")).is_err());
++        assert!(Quirks::parse(&format!("{ok}wide_tx_rate = \"vht4x2\"\n")).is_ok());
++        assert!(Quirks::parse(&format!("{ok}wide_tx_rate = \"mcs4\"\n")).is_err());
+     }
+ }
+diff --git a/crates/owly-radio/src/radiotap.rs b/crates/owly-radio/src/radiotap.rs
+index 9bd7306..7723621 100644
+--- a/crates/owly-radio/src/radiotap.rs
++++ b/crates/owly-radio/src/radiotap.rs
+@@ -21,6 +21,7 @@ const CHANNEL: u32 = 3;
+ const DBM_ANTSIGNAL: u32 = 5;
+ const TX_FLAGS: u32 = 15;
+ const MCS: u32 = 19;
++const VHT: u32 = 21;
+ const EXT: u32 = 31;
+ 
+ const F_FCS: u8 = 0x10;
+@@ -143,6 +144,18 @@ pub fn tx_header(rate: TxRate, no_ack: bool) -> Vec<u8> {
+             // Known: bandwidth, MCS, guard interval. 20 MHz.
+             fields.extend_from_slice(&[0x07, if sgi { 0x04 } else { 0 }, mcs]);
+         }
++        TxRate::Vht { mcs, streams, sgi } => {
++            if no_ack {
++                present |= 1 << TX_FLAGS;
++                fields.extend_from_slice(&F_TX_NOACK.to_le_bytes());
++            }
++            present |= 1 << VHT;
++            // Known: guard interval, bandwidth. 80 MHz, one user; coding,
++            // group and partial AID left out.
++            fields.extend_from_slice(&0x0044u16.to_le_bytes());
++            fields.extend_from_slice(&[if sgi { 0x04 } else { 0 }, 4, mcs << 4 | streams]);
++            fields.extend_from_slice(&[0; 7]);
++        }
+     }
+     let len = 8 + fields.len();
+     let mut out = Vec::with_capacity(len);
+diff --git a/crates/owly-radio/src/rtnl.rs b/crates/owly-radio/src/rtnl.rs
+index d7945a0..4c86ceb 100644
+--- a/crates/owly-radio/src/rtnl.rs
++++ b/crates/owly-radio/src/rtnl.rs
+@@ -1,7 +1,7 @@
+ //! rtnetlink, for what the radio does to links and addresses: bring an
+ //! interface up or down, give it the station's MAC (AWDL-2), give `awdl0`
+-//! its link-local address without DAD (NET-1), and give each AWDL peer a
+-//! neighbour entry (NET-2).
++//! its link-local address without DAD (NET-1) and a TCP congestion control,
++//! and give each AWDL peer a neighbour entry (NET-2).
+ 
+ use std::io;
+ use std::net::Ipv6Addr;
+@@ -14,6 +14,7 @@ use crate::netlink::{Attrs, NLM_F_CREATE, NLM_F_REPLACE, Socket};
+ const RTM_NEWLINK: u16 = 16;
+ const RTM_NEWADDR: u16 = 20;
+ const RTM_DELADDR: u16 = 21;
++const RTM_NEWROUTE: u16 = 24;
+ const RTM_NEWNEIGH: u16 = 28;
+ const RTM_DELNEIGH: u16 = 29;
+ 
+@@ -26,6 +27,16 @@ const IFA_LOCAL: u16 = 2;
+ const IFA_FLAGS: u16 = 8;
+ const IFA_F_NODAD: u32 = 0x02;
+ const RT_SCOPE_LINK: u8 = 253;
++const RTA_DST: u16 = 1;
++const RTA_OIF: u16 = 4;
++const RTA_PRIORITY: u16 = 6;
++const RTA_METRICS: u16 = 8;
++const RTAX_CC_ALGO: u16 = 16;
++const RT_TABLE_MAIN: u8 = 254;
++const RTPROT_KERNEL: u8 = 2;
++const RTN_UNICAST: u8 = 1;
++/// The metric of the routes the kernel makes for addresses.
++const ADDRCONF_PRIORITY: u32 = 256;
+ const NDA_DST: u16 = 1;
+ const NDA_LLADDR: u16 = 2;
+ const NUD_PERMANENT: u16 = 0x80;
+@@ -88,6 +99,37 @@ impl Rtnl {
+         self.socket.request(RTM_DELADDR, 0, &msg).map(drop)
+     }
+ 
++    /// Has TCP on an interface's link-local addresses use a congestion
++    /// control, by replacing the route the kernel made for them. The kernel
++    /// loads the module it's in.
++    pub fn set_congestion_control(&mut self, index: u32, name: &str) -> io::Result<()> {
++        let mut msg = vec![
++            AF_INET6,
++            64,
++            0,
++            0,
++            RT_TABLE_MAIN,
++            RTPROT_KERNEL,
++            0,
++            RTN_UNICAST,
++        ];
++        msg.extend_from_slice(&[0; 4]); // flags
++        let mut metrics = Attrs::new();
++        metrics.str(RTAX_CC_ALGO, name);
++        let mut a = Attrs::new();
++        a.bytes(
++            RTA_DST,
++            &Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0).octets(),
++        )
++        .u32(RTA_OIF, index)
++        .u32(RTA_PRIORITY, ADDRCONF_PRIORITY)
++        .nested(RTA_METRICS, &metrics);
++        msg.extend_from_slice(&a.0);
++        self.socket
++            .request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_REPLACE, &msg)
++            .map(drop)
++    }
++
+     /// NET-2: a permanent neighbour entry for an AWDL peer, `addr` at
+     /// `mac`, so nothing waits on neighbour discovery over the air.
+     pub fn add_neighbour(&mut self, index: u32, addr: Ipv6Addr, mac: MacAddr) -> io::Result<()> {
+diff --git a/crates/owly-radio/src/sys.rs b/crates/owly-radio/src/sys.rs
+index 5b495ef..b41237a 100644
+--- a/crates/owly-radio/src/sys.rs
++++ b/crates/owly-radio/src/sys.rs
+@@ -63,6 +63,8 @@ pub trait Ops: Send + Sync {
+     fn set_up(&self, iface: &str, up: bool) -> io::Result<()>;
+     /// Tunes a monitor interface (HT20).
+     fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()>;
++    /// Tunes a monitor interface to 80 MHz with `freq` as its primary.
++    fn set_freq_80(&self, iface: &str, freq: u32) -> io::Result<()>;
+     /// Joins AWDL's BSSID as an HT20 ad-hoc cell on a fixed channel.
+     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()>;
+     fn leave_ibss(&self, iface: &str) -> io::Result<()>;
+@@ -70,6 +72,9 @@ pub trait Ops: Send + Sync {
+     fn start_go(&self, iface: &str, freq: u32, mac: MacAddr) -> io::Result<()>;
+     /// Sets `/proc/sys/<key>`, with `key` in slashes.
+     fn sysctl(&self, key: &str, value: &str) -> io::Result<()>;
++    /// Has TCP on an interface's link-local addresses use a congestion
++    /// control.
++    fn set_congestion_control(&self, iface: &str, name: &str) -> io::Result<()>;
+     /// mt76's debugfs directory for this wiphy.
+     fn mt76_dir(&self, phy: &str) -> PathBuf;
+     fn read(&self, path: &Path) -> Option<String>;
+@@ -275,6 +280,9 @@ impl Ops for System {
+     fn set_freq(&self, iface: &str, freq: u32) -> io::Result<()> {
+         Nl80211::open()?.set_freq(self.ifindex(iface)?, freq)
+     }
++    fn set_freq_80(&self, iface: &str, freq: u32) -> io::Result<()> {
++        Nl80211::open()?.set_freq_80(self.ifindex(iface)?, freq)
++    }
+ 
+     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()> {
+         Nl80211::open()?.join_ibss(
+@@ -298,6 +306,10 @@ impl Ops for System {
+         fs::write(Path::new("/proc/sys").join(key), value)
+     }
+ 
++    fn set_congestion_control(&self, iface: &str, name: &str) -> io::Result<()> {
++        Rtnl::open()?.set_congestion_control(self.ifindex(iface)?, name)
++    }
++
+     fn mt76_dir(&self, phy: &str) -> PathBuf {
+         let debug = Path::new("/sys/kernel/debug");
+         if !debug.join("ieee80211").exists() {
+diff --git a/crates/owly-radio/tests/hwsim.rs b/crates/owly-radio/tests/hwsim.rs
+index 73ffafd..1bf9893 100644
+--- a/crates/owly-radio/tests/hwsim.rs
++++ b/crates/owly-radio/tests/hwsim.rs
+@@ -209,7 +209,8 @@ fn settings(station: &str, mode: &str, run: &Path) -> Settings {
+         channels: None,
+         aggregation: None,
+         tx_rate: None,
+-        tx_amsdu: false,
++        tx_amsdu: None,
++        wide_tx_rate: None,
+         hostapd: PathBuf::from("/usr/bin/hostapd"),
+         quirks,
+         run_dir: RunDir::new(run),
+diff --git a/crates/owly-radio/tests/injection.rs b/crates/owly-radio/tests/injection.rs
+index d4e67ef..6a3053f 100644
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -58,6 +58,8 @@ struct FakeOps {
+     late_supplicant: bool,
+     /// The same, but only once the monitor has its channel.
+     later_supplicant: Mutex<bool>,
++    /// The card takes no 80 MHz channel.
++    narrow: bool,
+     /// mac80211 has the plain monitor it tunes through: one that came up
+     /// while nothing else was.
+     tuner: Mutex<bool>,
+@@ -130,6 +132,7 @@ impl FakeOps {
+             fail_monitor: false,
+             late_supplicant: false,
+             later_supplicant: Mutex::new(false),
++            narrow: false,
+             tuner: Mutex::new(false),
+             ufw: false,
+             rfkill: false,
+@@ -336,6 +339,13 @@ impl Ops for FakeOps {
+         }
+         Ok(())
+     }
++    fn set_freq_80(&self, iface: &str, freq: u32) -> io::Result<()> {
++        self.call(format!("freq80 {iface} {freq}"));
++        if self.narrow {
++            return Err(io::Error::from_raw_os_error(22)); // EINVAL
++        }
++        Ok(())
++    }
+     fn join_ibss(&self, iface: &str, freq: u32) -> io::Result<()> {
+         self.call(format!("join {iface} {freq}"));
+         let no_ir = self
+@@ -367,6 +377,10 @@ impl Ops for FakeOps {
+         self.call(format!("sysctl {key}={value}"));
+         Ok(())
+     }
++    fn set_congestion_control(&self, iface: &str, name: &str) -> io::Result<()> {
++        self.call(format!("congestion {iface} {name}"));
++        Err(io::ErrorKind::NotFound.into())
++    }
+     fn mt76_dir(&self, phy: &str) -> PathBuf {
+         PathBuf::from(format!("/debug/{phy}/mt76"))
+     }
+@@ -487,7 +501,8 @@ impl Fx {
+             channels: None,
+             aggregation: None,
+             tx_rate: None,
+-            tx_amsdu: false,
++            tx_amsdu: None,
++            wide_tx_rate: None,
+             hostapd: self.dir.path().join("hostapd"),
+             quirks: Quirks::load(Path::new("/nonexistent")).unwrap(),
+             run_dir: self.run(),
+@@ -1066,9 +1081,13 @@ async fn active_monitor_mode() {
+     assert!(awdl.accept_addba && awdl.no_ack);
+     // The driver's rate, where radio.toml gives none.
+     assert_eq!(awdl.rate, TxRate::parse("mcs4").unwrap());
++    // So are 80 MHz, A-MSDUs and BBR, which this kernel doesn't have.
++    assert_eq!(awdl.wide_rate, TxRate::parse("vht4x2"));
++    assert!(awdl.amsdu);
+     let calls = fx.ops.calls();
++    assert!(calls.contains(&"congestion awdl0 bbr".into()), "{calls:?}");
+     assert_eq!(
+-        calls[..9],
++        calls[..10],
+         [
+             format!("managed {STATION} false"),
+             format!("down {STATION}"),
+@@ -1079,6 +1098,7 @@ async fn active_monitor_mode() {
+             format!("up {MONITOR}"),
+             format!("freq {STATION} 5745"),
+             format!("freq {MONITOR} 5745"),
++            format!("freq80 {MONITOR} 5745"),
+         ]
+     );
+     backend.down().await.unwrap();
+@@ -1220,6 +1240,44 @@ async fn a_turned_off_card_is_left_alone() {
+     assert_eq!(fx.journal(), None);
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn an_active_monitor_stays_20_mhz_wide_where_it_has_to() {
++    // The card or the regulatory domain won't have 80 MHz: back to 20.
++    let fx = Fx::with(|o| {
++        mt7612u(o);
++        o.narrow = true;
++    });
++    let mut backend = fx.backend();
++    backend.up().await.unwrap();
++    assert_eq!(fx.awdl().wide_rate, None);
++    let calls = fx.ops.calls();
++    let tried = calls.iter().position(|c| c.starts_with("freq80")).unwrap();
++    assert_eq!(calls[tried + 1], format!("freq {MONITOR} 5745"));
++    backend.down().await.unwrap();
++
++    // radio.toml turns it, and A-MSDUs, off.
++    let fx = Fx::with(mt7612u);
++    let mut settings = fx.settings();
++    settings.wide_tx_rate = Some(None);
++    settings.tx_amsdu = Some(false);
++    let mut backend = fx.backend_with(settings);
++    backend.up().await.unwrap();
++    let awdl = fx.awdl();
++    assert_eq!((awdl.wide_rate, awdl.amsdu), (None, false));
++    assert!(!fx.ops.calls().iter().any(|c| c.starts_with("freq80")));
++    backend.down().await.unwrap();
++
++    // There's no such channel on 2.4 GHz.
++    let fx = Fx::with(mt7612u);
++    let mut settings = fx.settings();
++    settings.channels = Some(vec![6]);
++    let mut backend = fx.backend_with(settings);
++    backend.up().await.unwrap();
++    assert_eq!(fx.awdl().radio.channel.0, 6);
++    assert_eq!(fx.awdl().wide_rate, None);
++    backend.down().await.unwrap();
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn an_active_monitor_outlasts_a_late_supplicant() {
+     // wpa_supplicant made the station a station again after it became a
+diff --git a/crates/owly-radio/tests/rtnl.rs b/crates/owly-radio/tests/rtnl.rs
+index abbc2c7..e59c104 100644
+--- a/crates/owly-radio/tests/rtnl.rs
++++ b/crates/owly-radio/tests/rtnl.rs
+@@ -64,6 +64,18 @@ fn links_and_addresses_change_in_a_namespace() {
+     let _ = rtnl.del_addr(index, addr);
+     rtnl.add_link_local_nodad(index, addr).unwrap();
+     assert_eq!(sys::link_local(DUMMY), Some((addr, false)));
++
++    // A congestion control on its route, in place of the kernel's own. Reno
++    // is in every kernel.
++    ops.set_congestion_control(DUMMY, "reno").unwrap();
++    let out = Command::new("ip")
++        .args(["-6", "route", "show", "dev", DUMMY])
++        .output()
++        .unwrap();
++    let routes = String::from_utf8(out.stdout).unwrap();
++    assert_eq!(routes.matches("fe80::/64").count(), 1, "{routes}");
++    assert!(routes.contains("congctl reno"), "{routes}");
++    assert!(ops.set_congestion_control(DUMMY, "nonesuch").is_err());
+     rtnl.del_addr(index, addr).unwrap();
+     assert_eq!(sys::link_local(DUMMY), None);
+ 

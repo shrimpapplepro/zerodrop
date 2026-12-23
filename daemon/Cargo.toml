@@ -1,6 +1,6 @@
 [package]
 name = "zerodrop-daemon"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -11,10 +11,11 @@ name = "zerodrop-daemon"
 path = "src/main.rs"
 
 [dependencies]
-# Owly's AirDrop protocol and driver, unmodified, pinned to one upstream
-# commit. The radio itself is owlyd's (the `owly` package), over D-Bus.
-owly-airdrop = { git = "https://github.com/t4t5/owly", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", features = ["mdns"] }
-owly-awdl = { git = "https://github.com/t4t5/owly", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2" }
+# Owly's AirDrop protocol and driver: one upstream commit with owly/patches on
+# top, which tools/get-owly.sh puts there. The radio itself is owlyd's (the
+# `owly` package), over D-Bus.
+owly-airdrop = { path = "../owly/source/crates/owly-airdrop", features = ["mdns"] }
+owly-awdl = { path = "../owly/source/crates/owly-awdl" }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.3"
 gethostname = "1.0"
