@@ -75,12 +75,6 @@ if(APP_INSTALL_SYSTEMD_SERVICE)
     )
 endif()
 
-# owlyd owns the radio and asks polkit who may use it. The launcher has no
-# login session for polkit to recognise, so the rule names the group instead.
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/config/49-zerodrop.rules"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/polkit-1/rules.d"
-)
-
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md" "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
     DESTINATION "${CMAKE_INSTALL_DOCDIR}"
 )
@@ -113,11 +107,14 @@ set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${APP_DEBIAN_ARCHITECTURE}")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "${APP_MAINTAINER}")
 set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
-set(APP_DEBIAN_DEPENDS "libc6, libstdc++6, libgcc-s1, libfreetype6, libpng16-16, libjpeg62-turbo, zlib1g, owly (>= 0.5.0), bluez")
+set(APP_DEBIAN_DEPENDS "libc6, libstdc++6, libgcc-s1, libfreetype6, libpng16-16, libjpeg62-turbo, zlib1g, bluez")
 if(FMT_INCLUDE_DIR AND FMT_LIBRARY)
     string(APPEND APP_DEBIAN_DEPENDS ", libfmt10")
 endif()
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "${APP_DEBIAN_DEPENDS}")
+# Not a dependency: no package source has owly for arm64, so the app offers to
+# install it (src/net/radio_setup.cpp).
+set(CPACK_DEBIAN_PACKAGE_SUGGESTS "owly (>= 0.5.0)")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
 set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION TRUE)
 

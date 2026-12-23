@@ -4,8 +4,8 @@ there is no AWDL radio. Speaks the same JSON lines (daemon/src/ipc.rs).
 
     ZERODROP_DAEMON=$PWD/tools/fake-daemon.py build/darwin-arm64/Debug/zerodrop
 
-FAKE picks what happens: normal (default), empty, noadapter, request, link,
-receive, fail.
+FAKE picks what happens: normal (default), empty, noadapter, setup,
+unsupported, request, link, receive, fail.
 """
 import json
 import os
@@ -36,7 +36,7 @@ def transfer(start, done, total):
 
 
 def browse():
-    if mode == "noadapter":
+    if mode in ("noadapter", "setup", "unsupported"):
         return
     emit("scan", active=True)
     if mode == "empty":
@@ -55,6 +55,10 @@ emit("ready", alias="Test Zero", dest="/home/test/Downloads", auto_accept=False)
 emit("radio", state="starting")
 if mode == "noadapter":
     emit("radio", state="down", kind="no_adapter", text="Plug in the USB Wi-Fi adapter.")
+elif mode == "unsupported":
+    emit("radio", state="down", kind="unsupported", text="This adapter doesn't work with AirDrop (rtw88_8821au).")
+elif mode == "setup":
+    emit("radio", state="down", kind="setup", text="AirDrop isn't set up yet. Press OK.")
 else:
     emit("radio", state="up", driver="mt76x2u", channel=149)
 files = [{"name": "IMG_0042.HEIC", "size": 3_400_000}, {"name": "IMG_0043.MOV", "size": 41_000_000}]
@@ -68,6 +72,9 @@ for line in sys.stdin:
     what = command["cmd"]
     if what == "quit":
         break
+    if what == "refresh" and mode == "setup":  # as after a successful setup
+        mode = "normal"
+        emit("radio", state="up", driver="mt76x2u", channel=149)
     if what == "browse" and command["on"] or what == "refresh":
         browse()
     elif what == "cancel":

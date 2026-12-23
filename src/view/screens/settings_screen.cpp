@@ -102,6 +102,8 @@ std::string SettingsScreen::value_of(Row row) {
                     return "Starting...";
                 case net::ServiceState::Radio::NoAdapter:
                     return "Not plugged in";
+                case net::ServiceState::Radio::NeedsSetup:
+                    return "Not set up";
                 case net::ServiceState::Radio::Down:
                     return state.radio_text;
             }

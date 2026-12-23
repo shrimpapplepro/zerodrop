@@ -11,6 +11,7 @@
 #include "label_util.h"
 #include "theme.h"
 #include "airdrop_service.h"
+#include "radio_setup.h"
 
 #include <string>
 
@@ -140,6 +141,10 @@ void ReceiveScreen::render() {
                     break;
                 case net::ServiceState::Radio::NoAdapter:
                     pill = "No adapter";
+                    pill_color = colors.warning;
+                    break;
+                case net::ServiceState::Radio::NeedsSetup:
+                    pill = "Not set up";
                     pill_color = colors.warning;
                     break;
                 case net::ServiceState::Radio::Down:
@@ -290,7 +295,9 @@ bool ReceiveScreen::on_key(uint32_t key) {
             }
             return true;
         case LV_KEY_ENTER:
-            if (count > 0) {
+            if (service.state().radio == net::ServiceState::Radio::NeedsSetup) {
+                net::Setup::instance().begin();
+            } else if (count > 0) {
                 detail_open_ = true;
                 lv_obj_remove_flag(detail_, LV_OBJ_FLAG_HIDDEN);
                 render_detail();

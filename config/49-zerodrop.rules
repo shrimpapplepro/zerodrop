@@ -1,8 +1,0 @@
-// ZeroDrop may turn on AirDrop's radio (owlyd, on the USB Wi-Fi adapter)
-// without a password: the launcher has no session for polkit to ask in.
-// Members of netdev can already manage Wi-Fi.
-polkit.addRule(function(action, subject) {
-    if (action.id == "io.github.t4t5.Owly.acquire" && subject.isInGroup("netdev")) {
-        return polkit.Result.YES;
-    }
-});

@@ -405,8 +405,10 @@ void Service::apply(const std::string& line) {
         } else if (radio == "starting") {
             state_.radio = ServiceState::Radio::Starting;
         } else {
-            state_.radio = str(event, "kind") == "no_adapter" ? ServiceState::Radio::NoAdapter
-                                                              : ServiceState::Radio::Down;
+            const auto kind = str(event, "kind");
+            state_.radio = kind == "no_adapter" ? ServiceState::Radio::NoAdapter
+                           : kind == "setup"    ? ServiceState::Radio::NeedsSetup
+                                                : ServiceState::Radio::Down;
             LOG_WARN("radio down: {}", state_.radio_text);
         }
     }

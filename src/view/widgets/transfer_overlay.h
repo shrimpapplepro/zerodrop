@@ -31,12 +31,14 @@ public:
     TransferOverlay(const TransferOverlay&) = delete;
     TransferOverlay& operator=(const TransferOverlay&) = delete;
 
+    // SetupOverlay sits in front and passes keys on to this.
+    static bool key_handler(uint32_t key, void* user_data);
+
 private:
     enum class Mode { Hidden, Request, Progress, Result, Message };
 
     void render();
     bool on_key(uint32_t key);
-    static bool key_handler(uint32_t key, void* user_data);
     static void changed_cb(lv_observer_t* observer, lv_subject_t* subject);
     static void auto_close_cb(lv_timer_t* timer);
 

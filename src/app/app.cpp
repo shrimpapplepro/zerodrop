@@ -14,6 +14,7 @@
 #include "screen_manager.h"
 #include "base_viewmodel.h"
 #include "theme.h"
+#include "setup_overlay.h"
 #include "transfer_overlay.h"
 #include "airdrop_service.h"
 
@@ -357,6 +358,7 @@ int Application::run() {
     service.set_settings_path((state_directory() / "settings.conf").string());
     service.start(service_options());
     view::widgets::TransferOverlay transfer_overlay(view_model, assets);
+    view::widgets::SetupOverlay setup_overlay(view_model, assets, transfer_overlay);
 
     DarkModePersistence dark_mode_persistence{user_config_path, view_model.is_dark_mode()};
     auto* dark_mode_observer = lv_subject_add_observer(view_model.dark_mode_subject(),

@@ -155,7 +155,8 @@ async fn session(link: &watch::Sender<Option<Link>>, announce: bool) -> Down {
     };
     if let Some(problem) = report["missing"].as_array().and_then(|m| m.first()) {
         let say = problem["say"].as_str().or(problem.as_str()).unwrap_or("The Wi-Fi adapter can't be used.");
-        return plug_in(say);
+        // Unconfigured, Owly looks at the first Wi-Fi it finds: the built-in one.
+        return if configured() { plug_in(say) } else { set_up() };
     }
     let (lease, dict) = match radio.acquire(0).await {
         Ok(lease) => lease,
@@ -192,13 +193,38 @@ async fn session(link: &watch::Sender<Option<Link>>, announce: bool) -> Down {
 }
 
 /// owlyd's own words for a missing interface name the interface; what helps
-/// is what to do about it.
+/// is what to do about it. Its words for a card it refuses fill a paragraph:
+/// those go to the log, and the screen gets one line.
 fn plug_in(say: &str) -> Down {
     if say.contains("doesn't exist") || say.contains("no Wi-Fi interface") {
         Down::new("no_adapter", "Plug in the USB Wi-Fi adapter.")
+    } else if say.contains("known not to work") {
+        Down::new("unsupported", format!("This adapter doesn't work with AirDrop{}.", driver_in(say)))
+    } else if say.contains("allow_untested") {
+        Down::new("unsupported", format!("Adapter not tested yet{}. See the README.", driver_in(say)))
     } else {
         Down::new("error", say)
     }
+}
+
+/// " (rtl8xxxu)" from "... this computer's Wi-Fi (rtl8xxxu, 0bda:f179) ...".
+fn driver_in(say: &str) -> String {
+    let card = say.split_once("Wi-Fi (").and_then(|(_, rest)| rest.split([',', ')']).next());
+    card.map(|driver| format!(" ({driver})")).unwrap_or_default()
+}
+
+/// The GUI offers to do what's missing.
+fn set_up() -> Down {
+    Down::new("setup", "AirDrop isn't set up yet. Press OK.")
+}
+
+/// Whether Owly has been told which interface to use.
+fn configured() -> bool {
+    std::fs::read_to_string("/etc/owly/radio.toml").is_ok_and(|text| names_station(&text))
+}
+
+fn names_station(config: &str) -> bool {
+    config.lines().any(|l| l.split_once('=').is_some_and(|(key, _)| key.trim() == "station"))
 }
 
 fn explain(e: &zbus::Error) -> Down {
@@ -211,12 +237,32 @@ fn explain(e: &zbus::Error) -> Down {
     };
     log(format!("radio: {name}: {message}"));
     match name.rsplit('.').next().unwrap_or_default() {
-        "NoRadio" => plug_in(&message),
+        "NoRadio" if configured() => plug_in(&message),
+        "NoRadio" => set_up(),
         "Busy" | "NotNow" => Down::new("busy", message),
-        "NotAuthorized" => Down::new("denied", "This user may not use the radio (polkit rule missing)."),
-        _ if name.contains("ServiceUnknown") || name.contains("ServiceNotFound") => {
-            Down::new("error", "The owly package isn't installed.")
-        }
+        "NotAuthorized" => set_up(),
+        _ if name.contains("ServiceUnknown") || name.contains("ServiceNotFound") => set_up(),
         _ => Down::new("error", message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_station_is_found_only_when_set() {
+        assert!(names_station("country = \"TW\"\n  station = \"airdrop0\"\n"));
+        assert!(!names_station("# station = \"wlan0\"\ncountry = \"TW\"\n"));
+        assert!(!names_station(""));
+    }
+
+    #[test]
+    fn a_refused_card_gets_one_line() {
+        let broken = plug_in("Owly is known not to work on this computer's Wi-Fi (rtw88_8821au, 2357:0120). On the RTL8821AU, AWDL syncs. To try it anyway, set allow_untested = true in /etc/owly/radio.toml.");
+        assert_eq!(broken.text, "This adapter doesn't work with AirDrop (rtw88_8821au).");
+        let untested = plug_in("Owly hasn't been tested on this computer's Wi-Fi (rt2800usb). To try it anyway, set allow_untested = true in /etc/owly/radio.toml, and please report how it goes.");
+        assert_eq!(untested.text, "Adapter not tested yet (rt2800usb). See the README.");
+        assert_eq!(plug_in("Interface airdrop0 doesn't exist.").kind, "no_adapter");
     }
 }

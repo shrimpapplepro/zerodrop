@@ -91,9 +91,9 @@ struct ServiceState {
     bool auto_accept{false};
     // The AWDL radio on the USB adapter. Without it nothing is sent or
     // received; the daemon keeps waiting for one.
-    enum class Radio { Starting, Up, NoAdapter, Down };
+    enum class Radio { Starting, Up, NoAdapter, NeedsSetup, Down };
     Radio radio{Radio::Starting};
-    std::string radio_text; // what's wrong, when Down or NoAdapter
+    std::string radio_text; // what's wrong, when it isn't Up or Starting
     std::string driver;
     int channel{0};
     bool scanning{false};

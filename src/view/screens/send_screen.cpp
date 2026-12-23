@@ -11,6 +11,7 @@
 #include "label_util.h"
 #include "theme.h"
 #include "airdrop_service.h"
+#include "radio_setup.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -252,6 +253,10 @@ bool SendScreen::on_key(uint32_t key) {
             }
             return true;
         case LV_KEY_ENTER:
+            if (net::Service::instance().state().radio == net::ServiceState::Radio::NeedsSetup) {
+                net::Setup::instance().begin();
+                return true;
+            }
             send_to_selected();
             return true;
         case 'p':

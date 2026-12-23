@@ -13,67 +13,97 @@ radio link (AWDL) for Linux.
 
 ## What it needs
 
-- **A USB Wi-Fi adapter.** The CardputerZero's own Wi-Fi can't speak AWDL.
-  Tested with a Comfast adapter on the MediaTek MT7612U chip (`0e8d:7612`); see
-  Owly's list for others. The built-in Wi-Fi stays connected.
-- **The `owly` package**, 0.5.0 or newer: its service, `owlyd`, runs the radio.
-  Not in Debian; see Installing.
+- **A USB Wi-Fi adapter** that Owly supports; see Adapters. The CardputerZero's
+  own Wi-Fi can't speak AWDL, and stays connected.
+- **Owly's system service**, `owlyd`, which runs the radio. ZeroDrop offers to
+  install it the first time it is opened.
 - **On the iPhone or iPad, to receive from ZeroDrop:** Control Center > hold the
   Wi-Fi tile > AirDrop > **Everyone for 10 Minutes**. Contacts Only needs an
   Apple Account on both sides, which this device doesn't have.
 
 ## Status
 
-0.1.0, early. On a CardputerZero, sending to a real iPhone works. Receiving is
-tested with this repository's own test sender (accept, decline, cancel, links,
-folders, a 63 MB file), but not yet from an Apple device.
+0.2.0, early. On a CardputerZero, sending to and receiving from a real iPhone
+both work.
 
 ## Installing
 
-There are no ready-made packages yet: build both on arm64 Debian 13 (a Raspberry
-Pi 4 or 5 will do), then install them on the CardputerZero.
-
-**1. Owly.** With Rust 1.88 or newer and `dpkg-dev`:
-
-```bash
-git clone https://github.com/t4t5/owly && cd owly
-git checkout b611c3024924cf9fa20a048dfeaaafd3ce1e39c2   # the commit ZeroDrop is built on
-packaging/package.sh deb                                # owly_0.5.0-1_arm64.deb
-```
-
-**2. ZeroDrop.** From any computer with SSH access to that machine, which needs
-Rust and Docker:
+There is no ready-made ZeroDrop package yet. Build one from any computer with SSH
+access to an arm64 Debian 13 machine that has Rust and Docker (a Raspberry Pi 4 or
+5 will do):
 
 ```bash
 BUILD_HOST=user@builder tools/build-deb.sh              # dist/ZeroDrop_*.deb
 ```
 
-**3. On the CardputerZero:**
+Then, on the CardputerZero:
 
 ```bash
-sudo apt install ./owly_0.5.0-1_arm64.deb ./ZeroDrop_0.1.0_m5stack1_arm64.deb
+sudo apt install ./ZeroDrop_0.2.0_m5stack1_arm64.deb
 systemctl --user restart APPLaunch.service
 ```
 
-**4. Point Owly at the adapter.** `wlan0` and `wlan1` can swap at boot, so give
-the adapter a fixed name in `/etc/systemd/network/10-airdrop.link`, with its own
-address from `ip link`:
+**The first time it is opened**, ZeroDrop asks to set AirDrop up. This needs the
+internet and your sudo password, once:
 
-```ini
-[Match]
-MACAddress=00:11:22:33:44:55
-[Link]
-Name=airdrop0
+<img src="docs/screenshots/setup.png" width="320" alt="Set up AirDrop? It installs Owly and sets up the USB Wi-Fi adapter">
+
+It runs one fixed script, `kSetupScript` in
+[`src/net/radio_setup.cpp`](src/net/radio_setup.cpp), which
+
+1. downloads Owly from this repository's
+   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1),
+   checks its SHA-256 and installs it with `apt`;
+2. writes `/etc/polkit-1/rules.d/49-zerodrop.rules`, so that your user may turn
+   the AirDrop radio on (see Permissions);
+3. gives a USB Wi-Fi adapter the fixed name `airdrop0`
+   (`/etc/systemd/network/10-zerodrop.link`) and names it in
+   `/etc/owly/radio.toml`, with the country this device's Wi-Fi is set to, or
+   else your time zone's. It decides which channels are allowed, so correct
+   `country` there if it is wrong.
+
+What is already there is kept, including your own `radio.toml`. If something goes
+wrong, `owly doctor` in a terminal says what is missing.
+
+**To undo it:**
+
+```bash
+sudo apt purge zerodrop owly
+sudo rm -f /etc/polkit-1/rules.d/49-zerodrop.rules /etc/systemd/network/10-zerodrop.link /etc/owly/radio.toml
 ```
 
-Name it, and your country, in `/etc/owly/radio.toml`, then plug the adapter in again:
+### Adapters
 
-```toml
-station = "airdrop0"
-country = "US"
+Setup names whichever USB Wi-Fi adapter is plugged in, so changing adapters needs
+no new setup. Use one at a time. Whether it works depends on its chip:
+
+| Chip | Driver | |
+| --- | --- | --- |
+| MediaTek MT7612U | `mt76x2u` | works; the one ZeroDrop is tested with |
+| Realtek RTL8812BU | `rtw88_8822bu` | works with Owly; not tried here |
+| Realtek RTL8852BU | `rtw89_8852bu` | off by default; needs `hostapd` |
+| Realtek RTL8188FTV | `rtl8xxxu` | off by default; needs `hostapd`; 2.4 GHz only, slow |
+| Atheros AR9271 | `ath9k_htc` | off by default; must itself be on a Wi-Fi network on channel 6 |
+| Realtek RTL8821AU | `rtw88_8821au` | doesn't work |
+
+This is from [Owly's list](https://github.com/t4t5/owly#supported-hardware), which
+grows with each release. Owly refuses a chip that is off by default or that it
+doesn't know. To try one anyway, add `allow_untested = true` to
+`/etc/owly/radio.toml` and, if it needs it, `sudo apt install hostapd`.
+
+### The Owly package
+
+Owly publishes no arm64 package, so the one ZeroDrop downloads is built from its
+unmodified source, with its own script. To build it yourself (Rust 1.88 or newer
+and `dpkg-dev`, on arm64 Debian 13):
+
+```bash
+git clone https://github.com/t4t5/owly && cd owly
+git checkout b611c3024924cf9fa20a048dfeaaafd3ce1e39c2
+packaging/package.sh deb                                # owly_0.5.0-1_arm64.deb
 ```
 
-`owly doctor` says whether everything is ready.
+If Owly 0.5.0 or newer is installed already, setup downloads nothing.
 
 ## Using it
 
@@ -115,10 +145,12 @@ Auto accept takes files from *anyone* in range; sender names can't be verified.
 ## Permissions
 
 The app and its daemon run as the normal user. `owlyd`, from the `owly` package,
-is the only part with network privileges. The launcher has no login session, so
-polkit would ask for an administrator's password each time; the package installs
-`/usr/share/polkit-1/rules.d/49-zerodrop.rules`, which lets members of the
-`netdev` group turn the AirDrop radio on. That group can already manage Wi-Fi.
+is the only part with network privileges. It asks polkit who may use the radio, and
+the launcher has no login session for polkit to recognise, so the rule that setup
+writes names your user, for that one action.
+
+Setup is the only thing that runs as root, and only after you confirm it. The
+password goes straight to `sudo` and is not kept.
 
 ## How it works
 
@@ -144,6 +176,7 @@ adapter is fine: the app says so and carries on once it is back.
 ```bash
 BUILD_HOST=user@builder tools/build-deb.sh           # dist/*.deb, on arm64 Debian 13
 (cd daemon && cargo test)                            # on Linux
+HOST=user@builder tools/test-setup-script.sh         # the setup script, in containers
 
 # simulator on a Mac
 cmake --preset darwin-arm64 -DZERODROP_DAEMON_BINARY=$PWD/tools/fake-daemon.py
