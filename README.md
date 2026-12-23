@@ -1,5 +1,7 @@
 # ZeroDrop: AirDrop for the M5 CardputerZero
 
+<img src="assets/images/zerodrop.png" width="96" align="right" alt="ZeroDrop icon">
+
 Send files and links to iPhones, iPads and Macs nearby, and receive theirs, over
 AirDrop. No app on the other device, no shared Wi-Fi network, no internet. A
 300 MB file is on an iPhone next to it in 16 seconds; see Speed.
