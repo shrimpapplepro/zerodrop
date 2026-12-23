@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:48:20 +0800
+Subject: [PATCH] A-MSDUs of up to 11 kB, and VHT MCS 7
+
+A frame at a VHT rate is as long as the peer's VHT capabilities say, which is
+11454 bytes for an iPhone: seven full packets rather than five.
+
+The MT7612U's wide rate is VHT MCS 7, from -50 dBm up. Between that and -55 dBm
+a rate over MCS 4 gives way to MCS 4.
+---
+ README.md                            |  2 +-
+ crates/owly-awdl/src/node.rs         | 28 +++++++++++++++----
+ crates/owly-awdl/src/tlv.rs          |  9 ++++++
+ crates/owly-awdl/tests/node.rs       | 41 ++++++++++++++++++++++++++++
+ crates/owly-radio/drivers.toml       | 11 +++++---
+ crates/owly-radio/src/config.rs      |  2 +-
+ crates/owly-radio/src/native.rs      | 14 ++++++----
+ crates/owly-radio/src/quirks.rs      |  2 +-
+ crates/owly-radio/tests/injection.rs |  2 +-
+ crates/owly-radio/tests/native.rs    |  2 +-
+ 10 files changed, 94 insertions(+), 19 deletions(-)
+
+diff --git a/README.md b/README.md
+index decdaf1..df96913 100644
+--- a/README.md
++++ b/README.md
+@@ -197,7 +197,7 @@ country = "DE"           # exclusive modes: the regulatory domain to ask for, el
+ channels = [6]           # exclusive modes: overrides the driver's channel order
+ aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
+ tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
+-wide_tx_rate = "vht4x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
++wide_tx_rate = "vht7x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
+ hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+ tx_amsdu = true          # overrides the driver's: send unicast as A-MSDUs where the peer takes them
+ ```
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index a467c57..f891e06 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -221,6 +221,9 @@ const GATHER_RECENT_US: u64 = 5_000;
+ 
+ /// A peer heard at this many dBm or more gets the wide rate.
+ const WIDE_RSSI: i8 = -55;
++/// What a wide rate over MCS 4 takes: 802.11 has receivers need 6 dB more
++/// for MCS 7. A peer heard less well gets MCS 4.
++const WIDE_FAST_RSSI: i8 = -50;
+ 
+ struct Queued {
+     packet: Ipv6Packet,
+@@ -817,10 +820,18 @@ impl Node {
+     /// signal, and nothing here notices frames that don't arrive, so a peer
+     /// gets the wide rate only while it's heard well.
+     fn rate_to(&self, peer: &Peer) -> TxRate {
+-        let near = peer.rssi.is_some_and(|r| r >= WIDE_RSSI);
++        let rssi = peer.rssi.unwrap_or(i8::MIN);
+         self.cfg
+             .wide_rate
+-            .filter(|_| near)
++            .filter(|_| rssi >= WIDE_RSSI)
++            .map(|r| match r {
++                TxRate::Vht { mcs, streams, sgi } if rssi < WIDE_FAST_RSSI => TxRate::Vht {
++                    mcs: mcs.min(4),
++                    streams,
++                    sgi,
++                },
++                r => r,
++            })
+             .and_then(|r| r.for_vht_peer(peer.vht.as_ref()?))
+             .unwrap_or_else(|| self.cfg.rate.for_peer(peer.ht.as_ref()))
+     }
+@@ -829,8 +840,13 @@ impl Node {
+     /// frames.
+     fn amsdu_limit(&self, peer: &Peer) -> Option<usize> {
+         let ht = peer.ht.filter(|_| self.cfg.amsdu)?;
++        let most = match (self.rate_to(peer), &peer.vht) {
++            // Its FCS counts too.
++            (TxRate::Vht { .. }, Some(vht)) => vht.max_mpdu() - frame::HEADER_LEN - 2 - 4,
++            _ => ht.max_amsdu(),
++        };
+         let frame = self.cfg.max_frame.saturating_sub(frame::HEADER_LEN + 2);
+-        Some(ht.max_amsdu().min(frame))
++        Some(most.min(frame))
+     }
+ 
+     /// Until when `first` waits for more packets to share an A-MSDU with,
+@@ -853,9 +869,11 @@ impl Node {
+         let mut len = frame::amsdu_subframe_len(first.packet.data.len());
+         let mut packets = 1;
+         for q in behind.filter(|q| q.packet.dst == first.packet.dst) {
+-            len += frame::amsdu_subframe_len(q.packet.data.len()) + 3;
++            let add = frame::amsdu_subframe_len(q.packet.data.len()) + 3;
++            len += add;
+             packets += 1;
+-            if packets == AMSDU_PACKETS || len > limit {
++            // Full, or no room for another like it.
++            if packets == AMSDU_PACKETS || len + add > limit {
+                 return None;
+             }
+         }
+diff --git a/crates/owly-awdl/src/tlv.rs b/crates/owly-awdl/src/tlv.rs
+index 5564ad7..dd7b3e8 100644
+--- a/crates/owly-awdl/src/tlv.rs
++++ b/crates/owly-awdl/src/tlv.rs
+@@ -213,6 +213,15 @@ impl VhtCapabilities {
+         top < 3 && u16::from(mcs) <= 7 + top
+     }
+ 
++    /// The largest frame it receives at a VHT rate, A-MSDUs included.
++    pub fn max_mpdu(&self) -> usize {
++        match self.info & 3 {
++            0 => 3895,
++            1 => 7991,
++            _ => 11454,
++        }
++    }
++
+     /// Short guard interval at 80 MHz.
+     pub fn sgi80(&self) -> bool {
+         self.info & 0x20 != 0
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 0ef737f..805925b 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -632,6 +632,7 @@ fn without_amsdus_no_packet_waits() {
+ #[test]
+ fn only_a_near_peer_on_80_mhz_gets_the_wide_rate() {
+     let wide = TxRate::parse("vht4x2").unwrap();
++    let fast = TxRate::parse("vht7x2").unwrap();
+     let narrow = TxRate::parse("mcs4").unwrap();
+     let mut vht = Vec::new();
+     tlv::put_vht_capabilities(&mut vht, &VhtCapabilities::TWO_STREAMS);
+@@ -639,6 +640,9 @@ fn only_a_near_peer_on_80_mhz_gets_the_wide_rate() {
+         (Some(wide), true, -40, wide),
+         (Some(wide), true, -55, wide),
+         (Some(wide), true, -56, narrow),
++        (Some(fast), true, -50, fast),
++        (Some(fast), true, -51, wide),
++        (Some(fast), true, -56, narrow),
+         (Some(wide), false, -40, narrow),
+         (None, true, -40, narrow),
+     ] {
+@@ -674,3 +678,40 @@ fn only_a_near_peer_on_80_mhz_gets_the_wide_rate() {
+         assert_eq!(says, wide_rate.is_some());
+     }
+ }
++
++#[test]
++fn a_wide_frame_is_as_long_as_the_peer_takes() {
++    // The most a VHT peer receives in one frame, by its capabilities, and
++    // how many full packets of awdl0's fit in it.
++    for (info, limit, packets) in [(0, 3895, 2), (1, 7991, 5), (2, 11454, 7)] {
++        let radio = RadioConstraints {
++            channel: Channel(149),
++            presence: Presence::Fixed,
++        };
++        let mut cfg = Config::new(US, "owly", radio);
++        cfg.amsdu = true;
++        cfg.max_frame = 11500;
++        cfg.wide_rate = TxRate::parse("vht4x2");
++        let mut n = Node::new(cfg, START);
++        let s = seq([149; SLOTS]);
++        let t = meet(&mut n, &s).plus(20_000);
++        let mut bytes = phone_frame(subtype::MIF, &s, 400 + 4 * 14, 64);
++        let vht = VhtCapabilities {
++            info,
++            ..VhtCapabilities::TWO_STREAMS
++        };
++        tlv::put_vht_capabilities(&mut bytes, &vht);
++        feed(&mut n, t, &bytes);
++        host_sends(&mut n, t, 0);
++        let mut frames = Vec::new();
++        for i in 1..=2 * packets {
++            let packet = Ipv6Packet::echo_request(US, PHONE, 7, i, &[0; 1450 - 48]);
++            let now = t.plus(10 * u64::from(i));
++            let a: Vec<Action> = n.handle(Input::Outbound { now, packet }).collect();
++            frames.extend(transmits(&a).iter().map(|f| f.bytes.len()));
++        }
++        assert_eq!(frames.len(), 2, "{packets} packets to a frame, at once");
++        assert_eq!(n.backlog(), 0);
++        assert!(frames.iter().all(|f| f + 4 <= limit), "{frames:?}");
++    }
++}
+diff --git a/crates/owly-radio/drivers.toml b/crates/owly-radio/drivers.toml
+index 2e6e0e7..cff0e7b 100644
+--- a/crates/owly-radio/drivers.toml
++++ b/crates/owly-radio/drivers.toml
+@@ -44,10 +44,13 @@
+ #   wide_tx_rate active-monitor mode: use all 80 MHz of a 5 GHz channel, and
+ #                send at this rate to peers that receive it and are heard at
+ #                -55 dBm or more, as radio.toml's wide_tx_rate takes it, which
+-#                overrides it. Peers further away get tx_rate (default: 20 MHz)
++#                overrides it. A rate over MCS 4 takes -50 dBm, and gives way to
++#                MCS 4 below that. Peers further away get tx_rate (default: 20
++#                MHz)
+ #   tx_amsdu     send unicast as A-MSDUs, where the peer takes them, which
+ #                radio.toml's tx_amsdu overrides. The card has to inject
+-#                frames of nearly 8 kB (default false)
++#                frames of nearly 8 kB, or 11.4 kB for a wide_tx_rate (default
++#                false)
+ #   mt76x02_short_slots
+ #                active-monitor mode: set mt76x02's slots to 5 GHz's 9 µs,
+ #                where the kernel leaves them at 20 (default false)
+@@ -99,11 +102,11 @@ channels = [149, 44, 6]
+ rx_ampdu = true
+ supports_tx_ldpc = true
+ tx_rate = "mcs4"
+-wide_tx_rate = "vht4x2"
++wide_tx_rate = "vht7x2"
+ tx_amsdu = true
+ mt76x02_short_slots = true
+ tcp_congestion = "bbr"
+-notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer. On all 80 MHz at VHT MCS 4 on two streams, with A-MSDUs and BBR, side by side with an iPhone (iOS 26): 120 MB sent in 13.5 s instead of about 86 s, and received at 8.6 MB/s instead of 2.5. MCS 9 there lost a fifth of the frames, and waiting for ACKs cost a third of the speed."
++notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer. On all 80 MHz at VHT MCS 4 on two streams, with A-MSDUs and BBR, side by side with an iPhone (iOS 26): 120 MB sent in 13.5 s instead of about 86 s, and received at 8.6 MB/s instead of 2.5. MCS 9 there lost a fifth of the frames, and waiting for ACKs cost a third of the speed. With 5 GHz's slots, at VHT MCS 7 and with frames of up to 11 kB: 300 MB sent at 18.5 MB/s and received at 15.2, from and to an SD card that reads 23 MB/s and writes 15. MCS 5, 7 and 8 lost about 6, 6 and 8 frames in 100. A TXOP limit of 2.5 ms, several frames for each contention, lost about 15 and halved the speed."
+ 
+ [drivers.iwlwifi]
+ status = "tested"
+diff --git a/crates/owly-radio/src/config.rs b/crates/owly-radio/src/config.rs
+index 6ac5c3c..c5b04f0 100644
+--- a/crates/owly-radio/src/config.rs
++++ b/crates/owly-radio/src/config.rs
+@@ -8,7 +8,7 @@
+ //! channels = [6]           # exclusive modes: overrides the driver's channel order
+ //! aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
+ //! tx_rate = "mcs7"         # overrides the driver's tx_rate: the data frame rate
+-//! wide_tx_rate = "vht4x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
++//! wide_tx_rate = "vht7x2"  # overrides the driver's: 80 MHz, at this rate to peers near enough; "off" for 20 MHz
+ //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+ //! tx_amsdu = true          # overrides the driver's: send unicast as A-MSDUs where the peer takes them
+ //! ```
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 10c8913..0158454 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -7,7 +7,7 @@
+ //! address as its MAC (AWDL-2) and its EUI-64 link-local address without
+ //! DAD (NET-1), MTU 1450 with offloads off, then brought up. Each peer that
+ //! turns valid gets a permanent neighbour entry (NET-2). The monitor asks
+-//! for MTU 8192 so A-MSDUs fit.
++//! for an MTU that A-MSDUs fit in.
+ 
+ use std::ffi::CString;
+ use std::io;
+@@ -25,8 +25,9 @@ use crate::rtnl::Rtnl;
+ 
+ /// `awdl0`'s MTU.
+ pub const TAP_MTU: u32 = 1450;
+-/// What the monitor interface asks for, so A-MSDUs fit.
+-pub const MONITOR_MTU: u32 = 8192;
++/// What the monitor interface asks for, so A-MSDUs fit, from the most a VHT
++/// peer takes on; the first the driver accepts.
++pub const MONITOR_MTUS: [u32; 2] = [11500, 8192];
+ /// The most a radiotap header of ours takes.
+ const RADIOTAP_MAX: usize = 24;
+ 
+@@ -48,8 +49,11 @@ impl Native {
+     ) -> io::Result<Native> {
+         let monitor_index = if_index(monitor)?;
+         let mut rtnl = Rtnl::open()?;
+-        if let Err(e) = rtnl.set_mtu(monitor_index, MONITOR_MTU) {
+-            tracing::info!("{monitor} keeps its MTU, not {MONITOR_MTU}: {e}");
++        if !MONITOR_MTUS
++            .iter()
++            .any(|mtu| rtnl.set_mtu(monitor_index, *mtu).is_ok())
++        {
++            tracing::info!("{monitor} keeps its MTU, not one of {MONITOR_MTUS:?}");
+         }
+         let monitor_mtu = std::fs::read_to_string(format!("/sys/class/net/{monitor}/mtu"))
+             .ok()
+diff --git a/crates/owly-radio/src/quirks.rs b/crates/owly-radio/src/quirks.rs
+index e96ca3c..c0047be 100644
+--- a/crates/owly-radio/src/quirks.rs
++++ b/crates/owly-radio/src/quirks.rs
+@@ -257,7 +257,7 @@ mod tests {
+         );
+         assert!(usb.rx_ampdu, "legacy turned -A on there");
+         assert_eq!(usb.tx_rate.as_deref(), Some("mcs4"));
+-        assert_eq!(usb.wide_tx_rate.as_deref(), Some("vht4x2"));
++        assert_eq!(usb.wide_tx_rate.as_deref(), Some("vht7x2"));
+         assert!(usb.tx_amsdu && usb.mt76x02_short_slots);
+         assert_eq!(usb.tcp_congestion.as_deref(), Some("bbr"));
+         let (mt7921, _) = quirks.get("mt7921e", None);
+diff --git a/crates/owly-radio/tests/injection.rs b/crates/owly-radio/tests/injection.rs
+index eb883ca..b5b6a1c 100644
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -1085,7 +1085,7 @@ async fn active_monitor_mode() {
+     // The driver's rate, where radio.toml gives none.
+     assert_eq!(awdl.rate, TxRate::parse("mcs4").unwrap());
+     // So are 80 MHz, A-MSDUs and BBR, which this kernel doesn't have.
+-    assert_eq!(awdl.wide_rate, TxRate::parse("vht4x2"));
++    assert_eq!(awdl.wide_rate, TxRate::parse("vht7x2"));
+     assert!(awdl.amsdu);
+     let calls = fx.ops.calls();
+     assert!(calls.contains(&"congestion awdl0 bbr".into()), "{calls:?}");
+diff --git a/crates/owly-radio/tests/native.rs b/crates/owly-radio/tests/native.rs
+index ae5c318..2feb556 100644
+--- a/crates/owly-radio/tests/native.rs
++++ b/crates/owly-radio/tests/native.rs
+@@ -155,7 +155,7 @@ fn the_kernel_reaches_a_phone_through_the_native_driver() {
+     let mtu = std::fs::read_to_string(format!("/sys/class/net/{TAP}/mtu")).unwrap();
+     assert_eq!(mtu.trim(), "1450");
+     let mtu = std::fs::read_to_string(format!("/sys/class/net/{MONITOR}/mtu")).unwrap();
+-    assert_eq!(mtu.trim(), "8192");
++    assert_eq!(mtu.trim(), "11500");
+ 
+     let air_index = nix::net::if_::if_nametoindex(AIR).unwrap();
+     let mut phone = Phone {

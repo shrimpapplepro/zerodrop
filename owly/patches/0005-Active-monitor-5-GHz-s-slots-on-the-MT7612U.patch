@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:48:20 +0800
+Subject: [PATCH] Active monitor: 5 GHz's slots on the MT7612U
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+mac80211 leaves a station's slots at 802.11b's 20 µs until it associates, which
+one that is a monitor never does, and mt76x02 keeps them in the radio. Every
+frame waited about 110 µs longer than 5 GHz's 9 µs slots have it wait. A new
+driver setting, mt76x02_short_slots, sets the register once the monitor is up.
+
+With nobody receiving, 10.4 kB frames at VHT MCS 7 went from 25.5 MB/s to 35.
+---
+ crates/owly-radio/drivers.toml           |  4 ++++
+ crates/owly-radio/src/injection/setup.rs | 26 +++++++++++++++++++++++-
+ crates/owly-radio/src/quirks.rs          |  9 +++++++-
+ crates/owly-radio/tests/injection.rs     | 26 ++++++++++++++++++++++++
+ docs/implementation.md                   |  1 +
+ 5 files changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/crates/owly-radio/drivers.toml b/crates/owly-radio/drivers.toml
+index 8802f5d..2e6e0e7 100644
+--- a/crates/owly-radio/drivers.toml
++++ b/crates/owly-radio/drivers.toml
+@@ -48,6 +48,9 @@
+ #   tx_amsdu     send unicast as A-MSDUs, where the peer takes them, which
+ #                radio.toml's tx_amsdu overrides. The card has to inject
+ #                frames of nearly 8 kB (default false)
++#   mt76x02_short_slots
++#                active-monitor mode: set mt76x02's slots to 5 GHz's 9 µs,
++#                where the kernel leaves them at 20 (default false)
+ #   tcp_congestion
+ #                the TCP congestion control for awdl0, where the kernel has
+ #                it (default: the system's). Unicast sent once loses a few
+@@ -98,6 +101,7 @@ supports_tx_ldpc = true
+ tx_rate = "mcs4"
+ wide_tx_rate = "vht4x2"
+ tx_amsdu = true
++mt76x02_short_slots = true
+ tcp_congestion = "bbr"
+ notes = "MediaTek MT7612U USB (0e8d:7612), kernels 7.2.9 and 6.12. Both ways with an iPhone; sending uses BLE wake-up. Unicast reaches the air on 5 GHz: on 149 a 3 MB photo from an iPhone in about 5 s, against 27 s for a 1.1 MB one on 6. Its active monitor answers A-MPDUs with a Block Ack itself: with legacy accepting the Block Ack session a 30 MB upload took 14 s instead of 47 s on 149. Channel changes can cancel the driver's TX-status cleanup, stalling injection that waits for ACKs. Sending to an iPhone 12 (iOS 26.1) on 149 at MCS 4 rather than 12 Mbit/s: a 4.5 MB photo in 4.7 s instead of 8.7 s, a 38 MB video in 37 s instead of 112 s; MCS 7 was no faster. Behind a wall, at the edge of range, MCS 4 reached the phone as often as 12 Mbit/s (one photo in two), while at MCS 7 the phone never saw the computer. On all 80 MHz at VHT MCS 4 on two streams, with A-MSDUs and BBR, side by side with an iPhone (iOS 26): 120 MB sent in 13.5 s instead of about 86 s, and received at 8.6 MB/s instead of 2.5. MCS 9 there lost a fifth of the frames, and waiting for ACKs cost a third of the speed."
+ 
+diff --git a/crates/owly-radio/src/injection/setup.rs b/crates/owly-radio/src/injection/setup.rs
+index 87386e1..448aefd 100644
+--- a/crates/owly-radio/src/injection/setup.rs
++++ b/crates/owly-radio/src/injection/setup.rs
+@@ -276,7 +276,9 @@ impl Setup<'_> {
+         let mut hostapd = None;
+         let mut rejoin = None;
+         let freq = if mode == Mode::ActiveMonitor {
+-            self.active_monitor(sta_mac, &freqs)?
++            let freq = self.active_monitor(sta_mac, &freqs)?;
++            self.short_slots(freq);
++            freq
+         } else {
+             let freq = if self.station.has(IfType::Adhoc) {
+                 let (cell, freq) = self.ibss_cell(sta_mac, &freqs)?;
+@@ -410,6 +412,28 @@ impl Setup<'_> {
+         Ok(())
+     }
+ 
++    /// mt76x02's slots at the 9 µs of 5 GHz, where the quirks ask. Nothing is
++    /// recorded to undo it: the station coming up again resets them.
++    fn short_slots(&self, freq: u32) {
++        /// `MT_BKOFF_SLOT_CFG`, whose low byte is the slot in µs.
++        const SLOTS: &str = "0x1104";
++        if !self.station.quirk.mt76x02_short_slots || freq < 5000 {
++            return;
++        }
++        let dir = self.ops.mt76_dir(&self.station.phy);
++        let (index, value) = (dir.join("regidx"), dir.join("regval"));
++        let set = || {
++            self.ops.write(&index, SLOTS).ok()?;
++            let old = self.ops.read(&value)?;
++            let old = u32::from_str_radix(old.trim_start_matches("0x"), 16).ok()?;
++            let new = old & !0xff | 9;
++            self.ops.write(&value, &format!("{new:#x}")).ok()
++        };
++        if set().is_none() {
++            tracing::warn!("can't set mt76x02's slots in {}", dir.display());
++        }
++    }
++
+     /// Asks for `country`'s regulatory domain and waits for the kernel to
+     /// apply it, then reads the channels it allows. A driver that manages
+     /// its own (Intel's LAR) ignores the request, so it isn't made.
+diff --git a/crates/owly-radio/src/quirks.rs b/crates/owly-radio/src/quirks.rs
+index fb7486c..e96ca3c 100644
+--- a/crates/owly-radio/src/quirks.rs
++++ b/crates/owly-radio/src/quirks.rs
+@@ -64,6 +64,13 @@ pub struct Quirk {
+     /// Unset, the system's.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub tcp_congestion: Option<String>,
++    /// Set mt76x02's slots to the 9 µs of 5 GHz on its channels. mac80211
++    /// does that for a station once it associates, and resets them to
++    /// 802.11b's 20 µs whenever one comes up, which leaves a monitor waiting
++    /// twice as long as it should before every frame. Active-monitor mode
++    /// only.
++    #[serde(default)]
++    pub mt76x02_short_slots: bool,
+     /// Send broadcast and multicast as unicast to each peer: the firmware
+     /// never sends group frames from the ad-hoc cell.
+     #[serde(default)]
+@@ -251,7 +258,7 @@ mod tests {
+         assert!(usb.rx_ampdu, "legacy turned -A on there");
+         assert_eq!(usb.tx_rate.as_deref(), Some("mcs4"));
+         assert_eq!(usb.wide_tx_rate.as_deref(), Some("vht4x2"));
+-        assert!(usb.tx_amsdu);
++        assert!(usb.tx_amsdu && usb.mt76x02_short_slots);
+         assert_eq!(usb.tcp_congestion.as_deref(), Some("bbr"));
+         let (mt7921, _) = quirks.get("mt7921e", None);
+         assert_eq!(mt7921.mode, Mode::ActiveMonitor);
+diff --git a/crates/owly-radio/tests/injection.rs b/crates/owly-radio/tests/injection.rs
+index 6a3053f..eb883ca 100644
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -385,6 +385,9 @@ impl Ops for FakeOps {
+         PathBuf::from(format!("/debug/{phy}/mt76"))
+     }
+     fn read(&self, path: &Path) -> Option<String> {
++        if path.ends_with("regval") {
++            return Some("0x00000114".into());
++        }
+         if path.starts_with("/debug") {
+             return Some("1".into());
+         }
+@@ -1278,6 +1281,29 @@ async fn an_active_monitor_stays_20_mhz_wide_where_it_has_to() {
+     backend.down().await.unwrap();
+ }
+ 
++#[tokio::test(flavor = "multi_thread")]
++async fn mt76x02_gets_5_ghzs_slots_on_5_ghz_only() {
++    let set = [
++        "write /debug/phy0/mt76/regidx 0x1104",
++        "write /debug/phy0/mt76/regval 0x109",
++    ];
++    for (channel, short) in [(149, true), (6, false)] {
++        let fx = Fx::with(mt7612u);
++        let mut settings = fx.settings();
++        settings.channels = Some(vec![channel]);
++        let mut backend = fx.backend_with(settings);
++        backend.up().await.unwrap();
++        assert_eq!(fx.awdl().radio.channel.0, channel);
++        let calls = fx.ops.calls();
++        let at = calls.windows(2).position(|c| c == set);
++        assert_eq!(at.is_some(), short, "{calls:?}");
++        // Once the monitor is up and tuned: a station coming up undoes it.
++        let up = calls.iter().rposition(|c| c.starts_with("up "));
++        assert!(at.is_none_or(|at| Some(at) > up), "{calls:?}");
++        backend.down().await.unwrap();
++    }
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn an_active_monitor_outlasts_a_late_supplicant() {
+     // wpa_supplicant made the station a station again after it became a
+diff --git a/docs/implementation.md b/docs/implementation.md
+index f6c79f8..645454a 100644
+--- a/docs/implementation.md
++++ b/docs/implementation.md
+@@ -40,6 +40,7 @@ Accepting Block Ack (AWDL-15) only helps where the hardware answers A-MPDUs itse
+ - **World regulatory domain:** with the kernel's domain at `00` and no `country` in `radio.toml`, 5 GHz is no-IR, but cfg80211's beacon hints lift the flag on the channels a card heard an AP on, and a phone doesn't come to a node there. In exclusive and active-monitor modes, unless the driver keeps its own domain, `owly-radio` leaves 5 GHz out in that case: its probe shows 44 and 149 as `world` and says to set `country`.
+ - **Wi-Fi turned off:** while rfkill blocks the card, its interfaces don't come up. `owly-radio`'s probe reports it, and the radio doesn't start, rather than failing partway.
+ - **Firewall (NET-4):** host firewalls must let TCP `8771` in from `fe80::/10` on `awdl0`. `owly-radio`'s probe warns when ufw is on, `omdrop firewall install` adds the rule, and the NixOS module opens the port.
++- **802.11b's slots on 5 GHz:** mac80211 sets a station's slot time once it associates and until then leaves it at 20 µs, and `mt76x02` keeps the radio's at that while a monitor has it to itself. Every frame then waits about 100 µs longer than 5 GHz's 9 µs slots have it wait. With `mt76x02_short_slots`, `owly-radio` sets the register itself, which the station coming up again undoes.
+ - **Unflagged FCS:** some drivers, such as ath12k on the Qualcomm WCN7850, append the FCS to captured frames without setting radiotap's FCS flag, so every frame ends in four bytes that don't parse. When the flag is missing, `owly-radio` strips the last four bytes if they are the CRC-32 of the rest.
+ 
+ ## Testing

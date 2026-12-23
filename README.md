@@ -1,7 +1,8 @@
 # ZeroDrop: AirDrop for the M5 CardputerZero
 
 Send files and links to iPhones, iPads and Macs nearby, and receive theirs, over
-AirDrop. No app on the other device, no shared Wi-Fi network, no internet.
+AirDrop. No app on the other device, no shared Wi-Fi network, no internet. A
+300 MB file is on an iPhone next to it in 16 seconds; see Speed.
 
 <p>
   <img src="docs/screenshots/receive.png" width="320" alt="Receive tab">
@@ -19,15 +20,27 @@ package.
 - **Owly's system service**, `owlyd`, which runs the radio. ZeroDrop offers to
   install it the first time it is opened.
 - **On the iPhone or iPad, to receive from ZeroDrop:** Control Center > hold the
-  Wi-Fi tile > AirDrop > **Everyone for 10 Minutes**. Contacts Only needs an
-  Apple Account on both sides, which this device doesn't have.
+  Wi-Fi tile > AirDrop > **Everyone for 10 Minutes**. After that time it goes
+  back by itself, and the device is no longer in ZeroDrop's list. Contacts Only
+  needs an Apple Account on both sides, which this device doesn't have.
 
 ## Status
 
-0.3.0, early. On a CardputerZero, sending to and receiving from a real iPhone
-both work. With an MT7612U adapter right next to the iPhone, a 120 MB file took
-13.5 s to send and 14 s to receive, nearly 9 MB/s. Further away it is slower; that
-has not been measured.
+0.4.0, early. On a CardputerZero, sending to and receiving from a real iPhone
+both work. iPads and Macs use the same AirDrop, but haven't been tried yet.
+
+### Speed
+
+With an MT7612U adapter and the iPhone right next to it, a 300 MB file takes:
+
+| | Time | Speed |
+| --- | --- | --- |
+| to the iPhone | 16.2 s | 18.5 MB/s |
+| from the iPhone | 19.8 s | 15.2 MB/s |
+
+That is close to what the SD card manages in a CardputerZero: it reads about
+23 MB/s and writes 14 to 16. Further away it is slower; that has not been
+measured. Other adapters keep Owly's own settings, and haven't been tried.
 
 ## Installing
 
@@ -35,8 +48,8 @@ On the CardputerZero, with the package from the
 [latest release](https://github.com/shrimpapplepro/zerodrop/releases/latest):
 
 ```bash
-curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.3.0/ZeroDrop_0.3.0_m5stack1_arm64.deb
-sudo apt install ./ZeroDrop_0.3.0_m5stack1_arm64.deb
+curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.4.0/ZeroDrop_0.4.0_m5stack1_arm64.deb
+sudo apt install ./ZeroDrop_0.4.0_m5stack1_arm64.deb
 ```
 
 If it doesn't show up in the launcher, restart that:
@@ -52,7 +65,7 @@ It runs one fixed script, `kSetupScript` in
 [`src/net/radio_setup.cpp`](src/net/radio_setup.cpp), which
 
 1. downloads Owly from this repository's
-   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1zerodrop1),
+   [releases](https://github.com/shrimpapplepro/zerodrop/releases/tag/owly-0.5.0-1zerodrop2),
    checks its SHA-256 and installs it with `apt`;
 2. writes `/etc/polkit-1/rules.d/49-zerodrop.rules`, so that your user may turn
    the AirDrop radio on (see Permissions);
@@ -65,8 +78,7 @@ It runs one fixed script, `kSetupScript` in
 What is already there is kept, including your own `radio.toml`. After an update
 of ZeroDrop that comes with a newer Owly, it offers to run the script again.
 
-If something goes
-wrong, `owly doctor` in a terminal says what is missing.
+If something goes wrong, `owly doctor` in a terminal says what is missing.
 
 **To undo it:**
 
@@ -94,6 +106,11 @@ grows with each release. Owly refuses a chip that is off by default or that it
 doesn't know. To try one anyway, add `allow_untested = true` to
 `/etc/owly/radio.toml` and, if it needs it, `sudo apt install hostapd`.
 
+**5 GHz networks in the launcher's Wi-Fi list** come from the adapter. While
+ZeroDrop is closed, the system treats it as a second Wi-Fi card, and the list
+shows what both cards hear. The CardputerZero's own Wi-Fi is 2.4 GHz only and
+can't join those. While ZeroDrop is open, the adapter only does AirDrop.
+
 ### The Owly package
 
 Owly publishes no arm64 package, so ZeroDrop downloads its own build. **It is
@@ -103,19 +120,24 @@ report problems with it [here](https://github.com/shrimpapplepro/zerodrop/issues
 not to Owly. The changes:
 
 - On an MT7612U adapter, use an 80 MHz channel to an iPhone heard at -55 dBm or
-  more, and the original 20 MHz rate to one further away.
+  more, at a faster rate still from -50 dBm, and the original 20 MHz rate to one
+  further away.
+- On an MT7612U adapter, wait between frames for as long as 5 GHz asks. Linux
+  leaves it at the longer waits of 2.4 GHz.
 - On an MT7612U adapter, pack several packets into each Wi-Fi frame, and use the
   BBR congestion control, which copes better with the odd lost frame.
+- Hand data to and from the radio many packets at a time, which takes about half
+  the processor time.
 - Start reliably when `wpa_supplicant` lets go of the adapter late. Before, the
   radio could come up on the wrong channel and see nobody.
 - Send a file while packing it, instead of packing a whole copy first.
 
-`/etc/owly/radio.toml` can turn the first two off: `wide_tx_rate = "off"` and
-`tx_amsdu = false`. To build the package yourself (Rust 1.88 or newer and
-`dpkg-dev`, on arm64 Debian 13):
+In `/etc/owly/radio.toml`, `wide_tx_rate = "off"` turns the 80 MHz channel off,
+and `tx_amsdu = false` the packing. To build the package yourself (Rust 1.88 or
+newer and `dpkg-dev`, on arm64 Debian 13):
 
 ```bash
-BUILD_HOST=user@builder tools/build-owly.sh      # dist/owly_0.5.0-1zerodrop1_arm64.deb
+BUILD_HOST=user@builder tools/build-owly.sh      # dist/owly_0.5.0-1zerodrop2_arm64.deb
 ```
 
 If a newer Owly than that is installed already, setup leaves it alone.

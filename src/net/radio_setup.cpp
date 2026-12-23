@@ -349,8 +349,8 @@ id "$user" >/dev/null 2>&1 || { echo "No such user: $user" >&2; exit 2; }
 
 # github.com/t4t5/owly at b611c30 with ZeroDrop's owly/patches, built for arm64
 # by tools/build-owly.sh. A newer one, of anybody's, is left alone.
-OWLY=0.5.0-1zerodrop1
-OWLY_SHA256=83da149dd5bb6725f66a58ddc1fbb5bda03046b3be329c044f3346335c76146b
+OWLY=0.5.0-1zerodrop2
+OWLY_SHA256=cec8f1ba4ae2f5760dcbd9437fc97f471ce263323d864abe2a633906170c03a3
 URL="https://github.com/shrimpapplepro/zerodrop/releases/download/owly-$OWLY/owly_${OWLY}_arm64.deb"
 
 tmp=$(mktemp -d)

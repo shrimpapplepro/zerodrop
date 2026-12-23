@@ -1,0 +1,1118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ZeroDrop contributors <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 20:48:20 +0800
+Subject: [PATCH] Many packets at a time between awdl0 and the radio
+
+awdl0 takes TCP over IPv6 in frames of up to 64 kB, with checksums left to do
+(TSO), and hands received segments over joined together, so the kernel handles
+one packet where it handled dozens. The driver reads what waits in one go and
+lines it up before it sends any (Input::Burst), and a frame reaches the radio
+without being copied first.
+
+The radio thread needs about half the processor time for the same data.
+---
+ crates/owly-awdl/src/driver.rs    |  60 +++-
+ crates/owly-awdl/src/frame.rs     |   6 +-
+ crates/owly-awdl/src/node.rs      |  27 +-
+ crates/owly-awdl/tests/node.rs    |  39 +++
+ crates/owly-radio/Cargo.toml      |   2 +-
+ crates/owly-radio/src/lib.rs      |   1 +
+ crates/owly-radio/src/native.rs   | 154 ++++++++---
+ crates/owly-radio/src/offload.rs  | 443 ++++++++++++++++++++++++++++++
+ crates/owly-radio/tests/native.rs | 126 +++++++++
+ 9 files changed, 802 insertions(+), 56 deletions(-)
+ create mode 100644 crates/owly-radio/src/offload.rs
+
+diff --git a/crates/owly-awdl/src/driver.rs b/crates/owly-awdl/src/driver.rs
+index a8867fe..6392225 100644
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -36,6 +36,9 @@ const RETRY_US: u64 = 100_000;
+ /// How soon to try again once the radio's queue was full.
+ const RETRY_PAUSE: Duration = Duration::from_micros(500);
+ const STATS_EVERY: Duration = Duration::from_secs(10);
++/// Frames or packets taken in a row before the other side and the timers get
++/// their turn: a few milliseconds' worth at most.
++const BATCH: usize = 32;
+ 
+ /// A frame heard on the air.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -54,6 +57,11 @@ pub trait Air {
+     /// frame, since the driver races it against its timers.
+     fn recv(&mut self) -> impl Future<Output = io::Result<Received>>;
+ 
++    /// The next frame, if one was heard already.
++    fn try_recv(&mut self) -> Option<Received> {
++        None
++    }
++
+     /// Hands a frame to the radio without waiting, at its rate and with or
+     /// without an ACK as it says. Gives it back when the radio's queue is
+     /// full, to be tried again; a frame the radio refuses for any other
+@@ -68,10 +76,19 @@ pub trait Netif {
+     /// loses no packet, as with [`Air::recv`].
+     fn recv(&mut self) -> impl Future<Output = io::Result<Ipv6Packet>>;
+ 
++    /// The next packet, if one waits already.
++    fn try_recv(&mut self) -> Option<Ipv6Packet> {
++        None
++    }
++
+     /// Hands the host a packet from a peer. One it can't take now is
+     /// dropped, as a full queue would drop it.
+     fn deliver(&mut self, packet: Ipv6Packet);
+ 
++    /// No more packets follow at once: an interface that delivers them
++    /// together does so now.
++    fn flush(&mut self) {}
++
+     /// A peer turned valid, and may be reached from now on: an interface
+     /// that keeps neighbour entries gets one for its link-local address
+     /// (NET-2).
+@@ -230,6 +247,20 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         tokio::time::Instant::from_std(self.epoch + Duration::from_micros(t.0.saturating_sub(1)))
+     }
+ 
++    fn heard(&mut self, rx: &Received) {
++        let now = self.now();
++        self.handle(Input::Frame {
++            rx_time: now,
++            rssi: rx.rssi,
++            bytes: &rx.bytes,
++        });
++    }
++
++    fn outbound(&mut self, packets: Vec<Ipv6Packet>) {
++        let now = self.now();
++        self.handle(Input::Burst { now, packets });
++    }
++
+     fn handle(&mut self, input: Input) {
+         let actions: Vec<Action> = self.node.handle(input).collect();
+         for a in actions {
+@@ -371,12 +402,12 @@ impl<A: Air, N: Netif> Driver<A, N> {
+         Some(self.instant(now.plus(wait.max(1))))
+     }
+ 
+-    /// Whether to read the host's next packet. Not while as many as the
++    /// How many more of the host's packets to read. None while as many as the
+     /// node queues wait already, as legacy stopped reading `awdl0` while it
+     /// held a frame: the host's queue holds them meanwhile, and drops the newest
+     /// when full rather than the node dropping its oldest.
+-    fn takes_outbound(&self) -> bool {
+-        self.node.backlog() + self.unicast.len() < UNICAST_QUEUE
++    fn room(&self) -> usize {
++        UNICAST_QUEUE.saturating_sub(self.node.backlog() + self.unicast.len())
+     }
+ 
+     fn publish_peers(&self) {
+@@ -438,15 +469,28 @@ async fn run<A: Air, N: Netif>(mut d: Driver<A, N>) -> Result<(), String> {
+             _ = d.stopped.changed() => return Ok(()),
+             r = d.air.recv() => match r {
+                 Ok(rx) => {
+-                    let now = d.now();
+-                    d.handle(Input::Frame { rx_time: now, rssi: rx.rssi, bytes: &rx.bytes });
++                    d.heard(&rx);
++                    for _ in 1..BATCH {
++                        match d.air.try_recv() {
++                            Some(rx) => d.heard(&rx),
++                            None => break,
++                        }
++                    }
++                    d.netif.flush();
+                 }
+                 Err(e) => return Err(e.to_string()),
+             },
+-            r = d.netif.recv(), if d.takes_outbound() => match r {
++            r = d.netif.recv(), if d.room() > 0 => match r {
+                 Ok(packet) => {
+-                    let now = d.now();
+-                    d.handle(Input::Outbound { now, packet });
++                    let most = d.room().min(BATCH);
++                    let mut packets = Vec::with_capacity(most);
++                    packets.push(packet);
++                    while packets.len() < most
++                        && let Some(packet) = d.netif.try_recv()
++                    {
++                        packets.push(packet);
++                    }
++                    d.outbound(packets);
+                 }
+                 Err(e) => return Err(e.to_string()),
+             },
+diff --git a/crates/owly-awdl/src/frame.rs b/crates/owly-awdl/src/frame.rs
+index 95e80d7..cbadcaa 100644
+--- a/crates/owly-awdl/src/frame.rs
++++ b/crates/owly-awdl/src/frame.rs
+@@ -330,7 +330,11 @@ pub fn amsdu_frame(
+     awdl_seq: u16,
+     packets: &[&[u8]],
+ ) -> Vec<u8> {
+-    let mut out = Vec::with_capacity(2048);
++    let len: usize = packets
++        .iter()
++        .map(|p| amsdu_subframe_len(p.len()).next_multiple_of(4))
++        .sum();
++    let mut out = Vec::with_capacity(HEADER_LEN + 2 + len);
+     put_header(&mut out, fc::QOS_DATA, dst, src, seq);
+     out.le16(0x0080); // QoS control: A-MSDU present
+     for (i, p) in packets.iter().enumerate() {
+diff --git a/crates/owly-awdl/src/node.rs b/crates/owly-awdl/src/node.rs
+index f891e06..5222b30 100644
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -36,6 +36,9 @@ pub enum Input<'a> {
+     Timer(Time),
+     /// A packet the IP stack wants sent.
+     Outbound { now: Time, packet: Ipv6Packet },
++    /// Packets it wants sent, in order, that came together: they're lined up
++    /// before any is sent, so that they share frames.
++    Burst { now: Time, packets: Vec<Ipv6Packet> },
+ }
+ 
+ /// What a node asks of its host, in order.
+@@ -301,6 +304,12 @@ impl Node {
+                 self.enqueue(now, packet, &mut out);
+                 now
+             }
++            Input::Burst { now, packets } => {
++                for packet in packets {
++                    self.enqueue(now, packet, &mut out);
++                }
++                now
++            }
+         };
+         self.service(now, &mut out);
+         out.push(Action::ArmTimer(self.deadline(now)));
+@@ -907,17 +916,25 @@ impl Node {
+             let mut batch = Vec::from([q]);
+             if let Some(limit) = self.amsdu_limit(peer) {
+                 let mut len = frame::amsdu_subframe_len(batch[0].packet.data.len());
+-                let mut rest = VecDeque::new();
+-                while let Some(next) = items.pop_front() {
++                // Those to other peers keep their place behind it.
++                let mut others = Vec::new();
++                while batch.len() < AMSDU_PACKETS
++                    && let Some(next) = items.pop_front()
++                {
+                     let add = frame::amsdu_subframe_len(next.packet.data.len()) + 3;
+-                    if next.packet.dst == dst && batch.len() < AMSDU_PACKETS && len + add <= limit {
++                    if next.packet.dst != dst {
++                        others.push(next);
++                    } else if len + add <= limit {
+                         len += add;
+                         batch.push(next);
+                     } else {
+-                        rest.push_back(next);
++                        items.push_front(next);
++                        break;
+                     }
+                 }
+-                items = rest;
++                for q in others.into_iter().rev() {
++                    items.push_front(q);
++                }
+             }
+             let seq = self.next_seq();
+             let awdl_seq = self.awdl_seq;
+diff --git a/crates/owly-awdl/tests/node.rs b/crates/owly-awdl/tests/node.rs
+index 805925b..d89b071 100644
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -612,6 +612,45 @@ fn an_amsdu_that_doesnt_fill_goes_after_2_ms() {
+     assert_eq!((n.stats().tx_unicast, n.stats().tx_amsdu), (3, 1));
+ }
+ 
++#[test]
++fn packets_that_come_together_share_frames_in_order() {
++    // To two peers in turn: each gets its own, in order, in one frame.
++    const PAD: MacAddr = MacAddr([0x86, 0x08, 0x04, 0x8a, 0x2b, 0xf5]);
++    let (mut n, t) = gathering();
++    let s = seq([149; SLOTS]);
++    let pad = frame_from(PAD, subtype::MIF, &s, 400 + 4 * 14, 64);
++    feed(&mut n, t.plus(100), &pad);
++    let packets: Vec<Ipv6Packet> = (1..=16)
++        .map(|i| {
++            let to = if i % 2 == 0 { PAD } else { PHONE };
++            Ipv6Packet::echo_request(US, to, 7, i, b"together")
++        })
++        .collect();
++    let now = t.plus(200);
++    let a: Vec<Action> = n
++        .handle(Input::Burst {
++            now,
++            packets: packets.clone(),
++        })
++        .collect();
++    let sent = transmits(&a);
++    assert_eq!(sent.len(), 2, "one frame each, at once");
++    for (frame, to) in sent.into_iter().zip([PHONE, PAD]) {
++        assert_eq!(frame.to, to);
++        let places: Vec<usize> = packets
++            .iter()
++            .filter(|p| p.dst == to)
++            .map(|p| {
++                let mut found = frame.bytes.windows(p.data.len());
++                found.position(|w| w == p.data).expect("it's in there")
++            })
++            .collect();
++        assert_eq!(places.len(), 8);
++        assert!(places.is_sorted(), "{places:?}");
++    }
++    assert_eq!(n.backlog(), 0);
++}
++
+ #[test]
+ fn a_packet_after_a_pause_waits_for_none() {
+     let (mut n, t) = gathering();
+diff --git a/crates/owly-radio/Cargo.toml b/crates/owly-radio/Cargo.toml
+index 40448a2..bca20c3 100644
+--- a/crates/owly-radio/Cargo.toml
++++ b/crates/owly-radio/Cargo.toml
+@@ -11,7 +11,7 @@ categories = ["network-programming", "os::linux-apis", "hardware-support"]
+ 
+ [dependencies]
+ crc32fast = "1"
+-nix = { version = "0.31", default-features = false, features = ["fs", "net", "process", "signal", "socket", "time"] }
++nix = { version = "0.31", default-features = false, features = ["fs", "net", "process", "signal", "socket", "time", "uio"] }
+ owly-awdl = { version = "0.5.0", path = "../owly-awdl", features = ["driver"] }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+diff --git a/crates/owly-radio/src/lib.rs b/crates/owly-radio/src/lib.rs
+index 0c7e80e..7e74ee6 100644
+--- a/crates/owly-radio/src/lib.rs
++++ b/crates/owly-radio/src/lib.rs
+@@ -16,6 +16,7 @@ pub mod journal;
+ pub mod native;
+ pub mod netlink;
+ pub mod nl80211;
++pub mod offload;
+ pub mod pcap;
+ pub mod probe;
+ pub mod quirks;
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 0158454..2a53f43 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -5,12 +5,14 @@
+ //! injects radiotap frames. Its [`Netif`] is `awdl0`, which it makes itself:
+ //! a TAP device carrying Ethernet frames, created down, given the AWDL
+ //! address as its MAC (AWDL-2) and its EUI-64 link-local address without
+-//! DAD (NET-1), MTU 1450 with offloads off, then brought up. Each peer that
+-//! turns valid gets a permanent neighbour entry (NET-2). The monitor asks
+-//! for an MTU that A-MSDUs fit in.
++//! DAD (NET-1), MTU 1450, then brought up. The kernel's TCP hands over and
++//! takes many packets at once through it (see [`offload`](crate::offload)).
++//! Each peer that turns valid gets a permanent neighbour entry (NET-2). The
++//! monitor asks for an MTU that A-MSDUs fit in.
+ 
++use std::collections::VecDeque;
+ use std::ffi::CString;
+-use std::io;
++use std::io::{self, IoSlice};
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ 
+ use crate::radio::{MacAddr, PeerInfo};
+@@ -20,6 +22,7 @@ use owly_awdl::{Config, Ipv6Packet};
+ use tokio::io::unix::AsyncFd;
+ use tokio::sync::watch;
+ 
++use crate::offload::{self, Coalescer};
+ use crate::radiotap;
+ use crate::rtnl::Rtnl;
+ 
+@@ -63,7 +66,7 @@ impl Native {
+         cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500);
+ 
+         let air = packet_socket(monitor_index, false)?;
+-        let tap_fd = open_tap(tap)?;
++        let (tap_fd, offload) = open_tap(tap)?;
+         let index = if_index(tap)?;
+         // No address of the kernel's own beside ours.
+         let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{tap}/addr_gen_mode"), "1");
+@@ -87,7 +90,10 @@ impl Native {
+                     name,
+                     index,
+                     rtnl,
+-                    buf: vec![0; 16 * 1024],
++                    buf: vec![0; offload::HEADER_LEN + offload::MAX_FRAME],
++                    offload,
++                    waiting: VecDeque::new(),
++                    joined: Coalescer::default(),
+                 };
+                 Ok((monitor, tap))
+             },
+@@ -139,10 +145,23 @@ impl Air for Monitor {
+         }
+     }
+ 
++    fn try_recv(&mut self) -> Option<Received> {
++        loop {
++            // An error is for `recv` to find again.
++            let n = nix::unistd::read(self.fd.get_ref(), &mut self.buf).ok()?;
++            if let Some(rx) = radiotap::parse(&self.buf[..n]) {
++                return Some(Received {
++                    bytes: rx.frame.to_vec(),
++                    rssi: rx.rssi,
++                });
++            }
++        }
++    }
++
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+-        let mut buf = radiotap::tx_header(frame.rate, frame.no_ack);
+-        buf.extend_from_slice(&frame.bytes);
+-        match nix::unistd::write(self.fd.get_ref(), &buf) {
++        let header = radiotap::tx_header(frame.rate, frame.no_ack);
++        let parts = [IoSlice::new(&header), IoSlice::new(&frame.bytes)];
++        match nix::sys::uio::writev(self.fd.get_ref(), &parts) {
+             Ok(_) => Ok(()),
+             Err(nix::errno::Errno::EAGAIN | nix::errno::Errno::ENOBUFS) => Err(frame),
+             Err(e) => {
+@@ -160,19 +179,44 @@ struct Tap {
+     index: u32,
+     rtnl: Rtnl,
+     buf: Vec<u8>,
++    /// It puts a virtio-net header before each frame, which may hold many
++    /// packets.
++    offload: bool,
++    /// Packets of the last frame read, not taken yet.
++    waiting: VecDeque<Ipv6Packet>,
++    joined: Coalescer,
++}
++
++impl Tap {
++    /// Puts the packets of a frame read into `buf` in line.
++    fn take(&mut self, n: usize) {
++        if self.offload {
++            offload::segments(&self.buf[..n], |p| self.waiting.push_back(p));
++        } else {
++            self.waiting
++                .extend(Ipv6Packet::from_ethernet(&self.buf[..n]));
++        }
++    }
++
++    fn write(fd: &OwnedFd, name: &str, frame: &[u8]) {
++        if let Err(e) = nix::unistd::write(fd, frame)
++            && e != nix::errno::Errno::EAGAIN
++        {
++            tracing::debug!("{name} refused a packet: {e}");
++        }
++    }
+ }
+ 
+ impl Netif for Tap {
+     async fn recv(&mut self) -> io::Result<Ipv6Packet> {
+         loop {
++            if let Some(packet) = self.waiting.pop_front() {
++                return Ok(packet);
++            }
+             let mut guard = self.fd.readable().await?;
+             let read = guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut self.buf)?));
+             match read {
+-                Ok(Ok(n)) => {
+-                    if let Some(packet) = Ipv6Packet::from_ethernet(&self.buf[..n]) {
+-                        return Ok(packet);
+-                    }
+-                }
++                Ok(Ok(n)) => self.take(n),
+                 Ok(Err(e)) => {
+                     return Err(io::Error::new(
+                         e.kind(),
+@@ -184,15 +228,29 @@ impl Netif for Tap {
+         }
+     }
+ 
++    fn try_recv(&mut self) -> Option<Ipv6Packet> {
++        while self.waiting.is_empty() {
++            // An error is for `recv` to find again.
++            let n = nix::unistd::read(self.fd.get_ref(), &mut self.buf).ok()?;
++            self.take(n);
++        }
++        self.waiting.pop_front()
++    }
++
+     fn deliver(&mut self, packet: Ipv6Packet) {
+-        let frame = packet.to_ethernet();
+-        if let Err(e) = nix::unistd::write(self.fd.get_ref(), &frame)
+-            && e != nix::errno::Errno::EAGAIN
+-        {
+-            tracing::debug!("{} refused a packet: {e}", self.name);
++        let (fd, name) = (self.fd.get_ref(), &self.name);
++        if self.offload {
++            self.joined.push(&packet, |f| Tap::write(fd, name, f));
++        } else {
++            Tap::write(fd, name, &packet.to_ethernet());
+         }
+     }
+ 
++    fn flush(&mut self) {
++        let (fd, name) = (self.fd.get_ref(), &self.name);
++        self.joined.flush(|f| Tap::write(fd, name, f));
++    }
++
+     fn peer_up(&mut self, mac: MacAddr) {
+         if let Err(e) = self.rtnl.add_neighbour(self.index, mac.link_local(), mac) {
+             tracing::warn!("no neighbour entry for {mac}: {e}");
+@@ -290,9 +348,10 @@ fn zeroed_sockaddr_ll() -> nix::libc::sockaddr_ll {
+ }
+ 
+ /// A TAP device named `name`, carrying Ethernet frames with no packet
+-/// information header and no offloads, left down. It lasts as long as the
+-/// descriptor.
+-fn open_tap(name: &str) -> io::Result<OwnedFd> {
++/// information header, left down, and whether it takes TCP over IPv6 many
++/// packets at a time, with a virtio-net header before each frame. It lasts as
++/// long as the descriptor.
++fn open_tap(name: &str) -> io::Result<(OwnedFd, bool)> {
+     use nix::fcntl::{OFlag, open};
+     use nix::libc;
+     use nix::sys::stat::Mode;
+@@ -300,12 +359,10 @@ fn open_tap(name: &str) -> io::Result<OwnedFd> {
+     const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+     const IFF_TAP: libc::c_short = 0x0002;
+     const IFF_NO_PI: libc::c_short = 0x1000;
++    const IFF_VNET_HDR: libc::c_short = 0x4000;
++    const TUN_F_CSUM: libc::c_ulong = 0x01;
++    const TUN_F_TSO6: libc::c_ulong = 0x04;
+ 
+-    let fd = open(
+-        "/dev/net/tun",
+-        OFlag::O_RDWR | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+-        Mode::empty(),
+-    )?;
+     let cname = CString::new(name).map_err(|_| io::Error::other("a NUL in the name"))?;
+     let bytes = cname.as_bytes_with_nul();
+     if bytes.len() > libc::IFNAMSIZ {
+@@ -316,19 +373,34 @@ fn open_tap(name: &str) -> io::Result<OwnedFd> {
+     // struct ifreq: the name, then the flags.
+     let mut ifreq = [0u8; 40];
+     ifreq[..bytes.len()].copy_from_slice(bytes);
+-    ifreq[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_ne_bytes());
+-    #[allow(unsafe_code)]
+-    // SAFETY: TUNSETIFF reads and writes a struct ifreq, which `ifreq` is
+-    // big enough for and outlives the call.
+-    let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, ifreq.as_mut_ptr()) };
+-    if r < 0 {
+-        return Err(io::Error::last_os_error());
+-    }
+-    #[allow(unsafe_code)]
+-    // SAFETY: TUNSETOFFLOAD takes its argument by value.
+-    let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, 0 as libc::c_ulong) };
+-    if r < 0 {
+-        tracing::info!("{name} keeps its offloads: {}", io::Error::last_os_error());
++    let make = |flags: libc::c_short, offloads: libc::c_ulong| -> io::Result<OwnedFd> {
++        let fd = open(
++            "/dev/net/tun",
++            OFlag::O_RDWR | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
++            Mode::empty(),
++        )?;
++        let mut ifreq = ifreq;
++        ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
++        #[allow(unsafe_code)]
++        // SAFETY: TUNSETIFF reads and writes a struct ifreq, which `ifreq`
++        // is big enough for and outlives the call.
++        let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, ifreq.as_mut_ptr()) };
++        if r < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        #[allow(unsafe_code)]
++        // SAFETY: TUNSETOFFLOAD takes its argument by value.
++        let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETOFFLOAD as _, offloads) };
++        if r < 0 && offloads != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(fd)
++    };
++    match make(IFF_TAP | IFF_NO_PI | IFF_VNET_HDR, TUN_F_CSUM | TUN_F_TSO6) {
++        Ok(fd) => Ok((fd, true)),
++        Err(e) => {
++            tracing::info!("{name} takes its packets one by one: {e}");
++            Ok((make(IFF_TAP | IFF_NO_PI, 0)?, false))
++        }
+     }
+-    Ok(fd)
+ }
+diff --git a/crates/owly-radio/src/offload.rs b/crates/owly-radio/src/offload.rs
+new file mode 100644
+index 0000000..bdf1370
+--- /dev/null
++++ b/crates/owly-radio/src/offload.rs
+@@ -0,0 +1,443 @@
++//! Segmentation and coalescing for `awdl0`, in a virtio-net header's terms
++//! (`struct virtio_net_hdr`, linux/virtio_net.h).
++//!
++//! Without them the kernel's TCP and this process handle each 1450-byte
++//! packet by itself, which costs a slow computer more than the radio does.
++//! With them the kernel hands over up to 64 kB of one connection at once,
++//! which [`segments`] cuts into the packets that go on the air, and
++//! [`Coalescer`] puts packets that came in a row back together for it.
++
++use owly_awdl::{Ipv6Packet, MacAddr};
++
++/// Without `num_buffers`: what a TAP device puts first by default.
++pub const HEADER_LEN: usize = 10;
++/// The most the kernel hands over: an Ethernet header and a full IPv6
++/// packet.
++pub const MAX_FRAME: usize = 14 + 40 + 65535;
++
++const NEEDS_CSUM: u8 = 1;
++const GSO_NONE: u8 = 0;
++const GSO_TCPV6: u8 = 4;
++const GSO_ECN: u8 = 0x80;
++
++const ETH: usize = 14;
++const IP: usize = 40;
++const TCP: u8 = 6;
++const TCP_AT: usize = ETH + IP;
++const CSUM_AT: usize = 16;
++const FIN: u8 = 0x01;
++const PSH: u8 = 0x08;
++const ACK: u8 = 0x10;
++const CWR: u8 = 0x80;
++
++/// The one's complement sum of `data` in 16-bit words of native order, on
++/// top of `sum`; odd bytes count as if followed by a zero.
++fn add(mut sum: u64, data: &[u8]) -> u64 {
++    let (words, rest) = data.as_chunks::<4>();
++    for w in words {
++        sum += u64::from(u32::from_ne_bytes(*w));
++    }
++    if !rest.is_empty() {
++        let mut w = [0; 4];
++        w[..rest.len()].copy_from_slice(rest);
++        sum += u64::from(u32::from_ne_bytes(w));
++    }
++    sum
++}
++
++fn fold(mut sum: u64) -> u16 {
++    while sum >> 16 != 0 {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    sum as u16
++}
++
++/// The pseudo-header's share of a TCP checksum: addresses, length and
++/// protocol of the IPv6 packet `ip`, whose message is `len` bytes.
++fn pseudo(ip: &[u8], len: usize) -> u64 {
++    let sum = add(0, &ip[8..40]);
++    let sum = add(sum, &(len as u32).to_be_bytes());
++    add(sum, &[0, 0, 0, TCP])
++}
++
++/// The packets in what a TAP device with `IFF_VNET_HDR` hands over, with
++/// their checksums; none for what isn't IPv6, or can't be made sense of.
++pub fn segments(buf: &[u8], mut each: impl FnMut(Ipv6Packet)) {
++    let Some((header, frame)) = buf.split_at_checked(HEADER_LEN) else {
++        return;
++    };
++    let word = |at: usize| usize::from(u16::from_ne_bytes([header[at], header[at + 1]]));
++    let (flags, gso) = (header[0], header[1] & !GSO_ECN);
++    let (gso_size, start, offset) = (word(4), word(6), word(8));
++    // What's to be cut up is copied once, into its pieces.
++    let own = if gso == GSO_NONE {
++        frame.len()
++    } else {
++        frame.len().min(TCP_AT)
++    };
++    let Some(mut whole) = Ipv6Packet::from_ethernet(&frame[..own]) else {
++        return;
++    };
++    match gso {
++        GSO_NONE => {
++            if flags & NEEDS_CSUM != 0 {
++                // The field holds the pseudo-header's sum already.
++                let Some(from) = start.checked_sub(ETH) else {
++                    return;
++                };
++                let field = from + offset;
++                if field + 2 > whole.data.len() {
++                    return;
++                }
++                let sum = match !fold(add(0, &whole.data[from..])) {
++                    0 => 0xffff, // for UDP; TCP and ICMPv6 take either
++                    s => s,
++                };
++                whole.data[field..field + 2].copy_from_slice(&sum.to_ne_bytes());
++            }
++            each(whole);
++        }
++        GSO_TCPV6 => {
++            let ip = &frame[ETH..];
++            let Some(tcp) = ip.get(IP..).filter(|t| t.len() >= 20 && ip[6] == TCP) else {
++                return;
++            };
++            let headers = IP + usize::from(tcp[12] >> 4) * 4;
++            if gso_size == 0 || headers < IP + 20 || headers > ip.len() {
++                return;
++            }
++            let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
++            let pieces = ip[headers..].len().div_ceil(gso_size).max(1);
++            for i in 0..pieces {
++                let at = i * gso_size;
++                let payload = &ip[headers + at..(headers + at + gso_size).min(ip.len())];
++                let mut data = Vec::with_capacity(headers + payload.len());
++                data.extend_from_slice(&ip[..headers]);
++                data.extend_from_slice(payload);
++                let len = data.len() - IP;
++                data[4..6].copy_from_slice(&(len as u16).to_be_bytes());
++                data[IP + 4..IP + 8].copy_from_slice(&seq.wrapping_add(at as u32).to_be_bytes());
++                if i > 0 {
++                    data[IP + 13] &= !CWR;
++                }
++                if i + 1 < pieces {
++                    data[IP + 13] &= !(FIN | PSH);
++                }
++                data[IP + CSUM_AT..IP + CSUM_AT + 2].fill(0);
++                let sum = !fold(add(pseudo(&data, len), &data[IP..]));
++                data[IP + CSUM_AT..IP + CSUM_AT + 2].copy_from_slice(&sum.to_ne_bytes());
++                each(Ipv6Packet {
++                    dst: whole.dst,
++                    src: whole.src,
++                    data,
++                });
++            }
++        }
++        _ => {}
++    }
++}
++
++/// Puts TCP segments that came in a row back together, by the rules of the
++/// kernel's own receive offload: one connection, in order, the same in all
++/// but sequence number and checksum, which has to be right.
++#[derive(Default)]
++pub struct Coalescer {
++    /// A virtio-net header, an Ethernet header and the packet so far; empty
++    /// when none waits.
++    buf: Vec<u8>,
++    dst: Option<MacAddr>,
++    src: Option<MacAddr>,
++    /// Bytes in every segment but the last.
++    size: usize,
++    segments: usize,
++    /// The next segment's sequence number.
++    next: u32,
++}
++
++impl Coalescer {
++    /// Takes a packet for the host; `write` gets what's ready for the
++    /// device.
++    pub fn push(&mut self, packet: &Ipv6Packet, mut write: impl FnMut(&[u8])) {
++        let ip = &packet.data;
++        let Some((headers, payload)) = mergeable(ip) else {
++            self.flush(&mut write);
++            self.start(packet);
++            write(&self.buf);
++            self.buf.clear();
++            return;
++        };
++        let last = payload < self.size || ip[IP + 13] & PSH != 0;
++        if self.follows(packet, headers, payload) {
++            self.buf.extend_from_slice(&ip[headers..]);
++            self.buf[HEADER_LEN + TCP_AT + 13] |= ip[IP + 13] & PSH;
++            self.segments += 1;
++            self.next = self.next.wrapping_add(payload as u32);
++            if last {
++                self.flush(write);
++            }
++            return;
++        }
++        self.flush(&mut write);
++        self.start(packet);
++        let seq = &ip[IP + 4..IP + 8];
++        self.next =
++            u32::from_be_bytes([seq[0], seq[1], seq[2], seq[3]]).wrapping_add(payload as u32);
++        self.size = payload;
++        if ip[IP + 13] & PSH != 0 {
++            self.flush(write);
++        }
++    }
++
++    /// Hands over what waits for more. To be called whenever nothing more is
++    /// to be had at once.
++    pub fn flush(&mut self, mut write: impl FnMut(&[u8])) {
++        if self.buf.is_empty() {
++            return;
++        }
++        if self.segments > 1 {
++            let (header, frame) = self.buf.split_at_mut(HEADER_LEN);
++            let ip = &mut frame[ETH..];
++            let len = ip.len() - IP;
++            let headers = TCP_AT + usize::from(ip[IP + 12] >> 4) * 4;
++            header[0] = NEEDS_CSUM;
++            header[1] = GSO_TCPV6;
++            header[2..4].copy_from_slice(&(headers as u16).to_ne_bytes());
++            header[4..6].copy_from_slice(&(self.size as u16).to_ne_bytes());
++            header[6..8].copy_from_slice(&(TCP_AT as u16).to_ne_bytes());
++            header[8..10].copy_from_slice(&(CSUM_AT as u16).to_ne_bytes());
++            ip[4..6].copy_from_slice(&(len as u16).to_be_bytes());
++            let sum = fold(pseudo(ip, len));
++            ip[IP + CSUM_AT..IP + CSUM_AT + 2].copy_from_slice(&sum.to_ne_bytes());
++        }
++        write(&self.buf);
++        self.buf.clear();
++    }
++
++    fn start(&mut self, packet: &Ipv6Packet) {
++        self.buf.clear();
++        self.buf.extend_from_slice(&[0; HEADER_LEN]);
++        self.buf.extend_from_slice(&packet.dst.0);
++        self.buf.extend_from_slice(&packet.src.0);
++        self.buf.extend_from_slice(&[0x86, 0xdd]);
++        self.buf.extend_from_slice(&packet.data);
++        (self.dst, self.src) = (Some(packet.dst), Some(packet.src));
++        self.segments = 1;
++    }
++
++    fn follows(&self, packet: &Ipv6Packet, headers: usize, payload: usize) -> bool {
++        let Some(first) = self.buf.get(HEADER_LEN + ETH..) else {
++            return false;
++        };
++        let ip = &packet.data;
++        let (a, b) = (&first[..headers.min(first.len())], &ip[..headers]);
++        self.dst == Some(packet.dst)
++            && self.src == Some(packet.src)
++            && payload <= self.size
++            && first.len() - IP + payload <= 65535
++            && a.len() == b.len()
++            && ip[IP + 4..IP + 8] == self.next.to_be_bytes()
++            // All but the lengths, sequence numbers, PSH and checksums.
++            && a[..4] == b[..4]
++            && a[6..IP + 4] == b[6..IP + 4]
++            && a[IP + 8..IP + 13] == b[IP + 8..IP + 13]
++            && a[IP + 14..IP + 16] == b[IP + 14..IP + 16]
++            && a[IP + 18..] == b[IP + 18..]
++    }
++}
++
++/// The length of its headers and of its payload, if the packet is a TCP
++/// segment that may be joined with others: data and an ACK, nothing else,
++/// and intact.
++fn mergeable(ip: &[u8]) -> Option<(usize, usize)> {
++    let tcp = ip.get(IP..).filter(|t| t.len() >= 20)?;
++    let headers = IP + usize::from(tcp[12] >> 4) * 4;
++    let len = usize::from(u16::from_be_bytes([ip[4], ip[5]]));
++    let payload = ip.len().checked_sub(headers).filter(|n| *n > 0)?;
++    (ip[0] >> 4 == 6
++        && ip[6] == TCP
++        && len == tcp.len()
++        && headers >= IP + 20
++        && tcp[13] & !PSH == ACK
++        && fold(add(pseudo(ip, len), tcp)) == 0xffff)
++        .then_some((headers, payload))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const A: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
++    const B: MacAddr = MacAddr([0x86, 0x08, 0x04, 0x8a, 0x2b, 0xf4]);
++
++    fn packet(seq: u32, flags: u8, payload: &[u8]) -> Ipv6Packet {
++        let len = 32 + payload.len();
++        let mut data = vec![0x60, 1, 2, 3];
++        data.extend((len as u16).to_be_bytes());
++        data.extend([TCP, 64]);
++        data.extend(A.link_local().octets());
++        data.extend(B.link_local().octets());
++        data.extend([0x22, 0x33, 0x44, 0x55]);
++        data.extend(seq.to_be_bytes());
++        data.extend([9, 9, 9, 9, 8 << 4, flags, 1, 0, 0, 0, 0, 0]);
++        data.extend([1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8]); // timestamps
++        data.extend(payload);
++        let sum = !fold(add(pseudo(&data, len), &data[IP..]));
++        data[IP + CSUM_AT..IP + CSUM_AT + 2].copy_from_slice(&sum.to_ne_bytes());
++        Ipv6Packet {
++            dst: B,
++            src: A,
++            data,
++        }
++    }
++
++    fn bytes(n: usize) -> Vec<u8> {
++        (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
++    }
++
++    fn join(packets: &[Ipv6Packet]) -> Vec<Vec<u8>> {
++        let mut c = Coalescer::default();
++        let mut out = Vec::new();
++        for p in packets {
++            c.push(p, |b| out.push(b.to_vec()));
++        }
++        c.flush(|b| out.push(b.to_vec()));
++        c.flush(|_| panic!("nothing left"));
++        out
++    }
++
++    fn cut(buf: &[u8]) -> Vec<Ipv6Packet> {
++        let mut out = Vec::new();
++        segments(buf, |p| out.push(p));
++        out
++    }
++
++    #[test]
++    fn checksums_match_a_known_one() {
++        // RFC 1071's example.
++        let sum = fold(add(0, &[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]));
++        assert_eq!(sum.to_ne_bytes(), [0xdd, 0xf2]);
++        assert_eq!(fold(add(0, &[1, 2, 3])), fold(add(0, &[1, 2, 3, 0])));
++    }
++
++    #[test]
++    fn what_was_joined_comes_apart_the_same() {
++        let data = bytes(5 * 1378 + 100);
++        let near_wrap = u32::MAX - 2000;
++        let all: Vec<Ipv6Packet> = data
++            .chunks(1378)
++            .enumerate()
++            .map(|(i, c)| {
++                let flags = if i == 5 { ACK | PSH } else { ACK };
++                packet(near_wrap.wrapping_add(i as u32 * 1378), flags, c)
++            })
++            .collect();
++        let joined = join(&all);
++        assert_eq!(joined.len(), 1);
++        let h = &joined[0][..HEADER_LEN];
++        assert_eq!((h[0], h[1]), (NEEDS_CSUM, GSO_TCPV6));
++        assert_eq!(u16::from_ne_bytes([h[4], h[5]]), 1378);
++        assert_eq!(cut(&joined[0]), all);
++    }
++
++    #[test]
++    fn only_what_belongs_together_is_joined() {
++        let (x, y) = (bytes(1000), bytes(1000));
++        let first = packet(1, ACK, &x);
++        let next = packet(1001, ACK, &y);
++        assert_eq!(join(&[first.clone(), next.clone()]).len(), 1);
++        // A gap, a repeat, a longer one, none of these.
++        assert_eq!(join(&[first.clone(), packet(1002, ACK, &y)]).len(), 2);
++        assert_eq!(join(&[first.clone(), first.clone()]).len(), 2);
++        assert_eq!(
++            join(&[first.clone(), packet(1001, ACK, &bytes(1001))]).len(),
++            2
++        );
++        // After a short one or a push, a new start.
++        let short = [
++            first.clone(),
++            packet(1001, ACK, &y[..10]),
++            packet(1011, ACK, &y),
++        ];
++        assert_eq!(join(&short).len(), 2);
++        let push = [
++            first.clone(),
++            packet(1001, ACK | PSH, &y),
++            packet(2001, ACK, &y),
++        ];
++        assert_eq!(join(&push).len(), 2);
++        // Pure ACKs, FINs, SYNs and other protocols go as they are, in order.
++        for odd in [
++            packet(1001, ACK, &[]),
++            packet(1001, ACK | FIN, &y),
++            packet(1001, 2, &[]),
++        ] {
++            let out = join(&[first.clone(), odd.clone(), next.clone()]);
++            assert_eq!(out.len(), 3);
++            assert_eq!(out[1][..HEADER_LEN], [0; HEADER_LEN]);
++            assert_eq!(out[1][HEADER_LEN..], odd.to_ethernet());
++        }
++        let ping = Ipv6Packet::echo_request(A, B, 1, 1, b"x");
++        assert_eq!(join(&[first.clone(), ping, next.clone()]).len(), 3);
++        // Another ACK number, window, option, port or sender.
++        for at in [IP + 11, IP + 15, IP + 31, IP + 1, 23, 3] {
++            let mut other = next.clone();
++            other.data[at] ^= 1;
++            other.data[IP + CSUM_AT..IP + CSUM_AT + 2].fill(0);
++            let len = other.data.len() - IP;
++            let sum = !fold(add(pseudo(&other.data, len), &other.data[IP..]));
++            other.data[IP + CSUM_AT..IP + CSUM_AT + 2].copy_from_slice(&sum.to_ne_bytes());
++            assert_eq!(join(&[first.clone(), other]).len(), 2, "byte {at}");
++        }
++        // Damaged on the way: the kernel gets to see that.
++        let mut bad = next.clone();
++        *bad.data.last_mut().unwrap() ^= 1;
++        let out = join(&[first, bad.clone()]);
++        assert_eq!(out[1][HEADER_LEN..], bad.to_ethernet());
++    }
++
++    #[test]
++    fn a_joined_packet_stays_within_ipv6() {
++        let x = bytes(1378);
++        let many: Vec<Ipv6Packet> = (0..60).map(|i| packet(i * 1378, ACK, &x)).collect();
++        let joined = join(&many);
++        assert_eq!(joined.len(), 2);
++        assert!(joined.iter().all(|j| j.len() <= HEADER_LEN + MAX_FRAME));
++        let apart: Vec<Ipv6Packet> = joined.iter().flat_map(|j| cut(j)).collect();
++        assert_eq!(apart, many);
++    }
++
++    #[test]
++    fn a_checksum_left_open_is_filled_in() {
++        let want = packet(5, ACK | PSH, b"hello");
++        let mut open = want.clone();
++        let len = open.data.len() - IP;
++        let sum = fold(pseudo(&open.data, len));
++        open.data[IP + CSUM_AT..IP + CSUM_AT + 2].copy_from_slice(&sum.to_ne_bytes());
++        let mut buf = vec![NEEDS_CSUM, GSO_NONE, 0, 0, 0, 0];
++        buf.extend((TCP_AT as u16).to_ne_bytes());
++        buf.extend((CSUM_AT as u16).to_ne_bytes());
++        buf.extend(open.to_ethernet());
++        assert_eq!(cut(&buf), [want]);
++    }
++
++    #[test]
++    fn nonsense_is_dropped() {
++        let good = join(&[packet(1, ACK, &bytes(900)), packet(901, ACK, &bytes(900))]).remove(0);
++        for cut_at in [0, 5, HEADER_LEN, HEADER_LEN + 20, HEADER_LEN + 60] {
++            assert_eq!(cut(&good[..cut_at]), []);
++        }
++        for (at, v) in [
++            (1, 1),
++            (4, 0),
++            (HEADER_LEN + ETH + 6, 17),
++            (HEADER_LEN + TCP_AT + 12, 0x10),
++        ] {
++            let mut bad = good.clone();
++            bad[at] = v;
++            if at == 4 {
++                bad[5] = 0;
++            }
++            assert_eq!(cut(&bad), [], "byte {at}");
++        }
++    }
++}
+diff --git a/crates/owly-radio/tests/native.rs b/crates/owly-radio/tests/native.rs
+index 2feb556..3a98053 100644
+--- a/crates/owly-radio/tests/native.rs
++++ b/crates/owly-radio/tests/native.rs
+@@ -218,3 +218,129 @@ fn the_kernel_reaches_a_phone_through_the_native_driver() {
+     native.stop();
+     assert!(!ops.exists(TAP), "awdl0 goes with the driver");
+ }
++
++const TCP_ROLE: &str = "OWLY_NATIVE_TCP";
++const TCP_TEST: &str = "tcp_arrives_whole_in_both_directions";
++
++/// This test again, as `role`, in a network namespace of its own.
++fn unshared(role: &str, user: bool) -> Command {
++    let mut c = Command::new("unshare");
++    if user {
++        c.args(["--user", "--map-root-user"]);
++    }
++    c.args(["--net", "--mount", "--", "sh", "-ec"])
++        .arg("mount -t sysfs sysfs /sys && exec \"$0\" \"$@\"")
++        .arg(std::env::current_exe().unwrap())
++        .args([TCP_TEST, "--exact", "--nocapture"])
++        .env(TCP_ROLE, role);
++    c
++}
++
++fn pattern(from: usize, buf: &mut [u8]) {
++    for (i, b) in buf.iter_mut().enumerate() {
++        let n = from + i;
++        *b = (n ^ (n >> 8) ^ (n >> 16)) as u8;
++    }
++}
++
++/// Two kernels' TCP, each with a driver of its own, over a veth pair for the
++/// air: what the kernels hand over in bulk is cut up, sent, and joined again
++/// on the other side.
++// spec: NET-1
++#[test]
++fn tcp_arrives_whole_in_both_directions() {
++    use std::io::{Read, Write};
++    use std::net::{TcpListener, TcpStream};
++    const LEN: usize = 6_000_000;
++
++    let role = std::env::var(TCP_ROLE).ok();
++    let (us, them) = match role.as_deref() {
++        None => {
++            let status = unshared("a", true).status().expect("running unshare");
++            assert!(status.success(), "failed in its namespace");
++            return;
++        }
++        Some("a") => (US, PHONE),
++        Some(_) => (PHONE, US),
++    };
++    let mut child = None;
++    if us == US {
++        ip(&["link", "add", MONITOR, "type", "veth", "peer", "name", AIR]);
++        let c = unshared("b", false).spawn().unwrap();
++        // It's in its namespace once that isn't ours; then the other end of
++        // the air goes there.
++        let net = |p: &str| std::fs::read_link(format!("/proc/{p}/ns/net")).unwrap();
++        let pid = c.id().to_string();
++        while net(&pid) == net("self") {
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        ip(&["link", "set", AIR, "netns", &pid, "name", MONITOR]);
++        child = Some(c);
++    }
++    let ops = System;
++    let end = Instant::now() + Duration::from_secs(10);
++    while !ops.exists(MONITOR) {
++        assert!(Instant::now() < end, "no {MONITOR}");
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    ip(&["link", "set", MONITOR, "up"]);
++    let (peers_tx, peers) = watch::channel(Vec::new());
++    let mut cfg = Config::new(us, "owly-test", radio());
++    cfg.rssi_threshold = None;
++    cfg.amsdu = true;
++    let native = Native::start(MONITOR, TAP, cfg, peers_tx).expect("the driver starts");
++    let index = ops.index(TAP).unwrap();
++    while peers.borrow().is_empty() {
++        assert!(Instant::now() < end, "the two never met");
++        std::thread::sleep(Duration::from_millis(20));
++    }
++
++    let mut stream = if us == US {
++        let addr = SocketAddrV6::new(us.link_local(), 9000, 0, index);
++        TcpListener::bind(addr).unwrap().accept().unwrap().0
++    } else {
++        let addr = SocketAddrV6::new(them.link_local(), 9000, 0, index);
++        loop {
++            match TcpStream::connect(addr) {
++                Ok(s) => break s,
++                Err(e) => assert!(Instant::now() < end, "no connection: {e}"),
++            }
++            std::thread::sleep(Duration::from_millis(50));
++        }
++    };
++    stream
++        .set_read_timeout(Some(Duration::from_secs(20)))
++        .unwrap();
++    let mut out = stream.try_clone().unwrap();
++    let writer = std::thread::spawn(move || {
++        let mut buf = vec![0; 100_003];
++        let mut at = 0;
++        while at < LEN {
++            let n = buf.len().min(LEN - at);
++            pattern(at, &mut buf[..n]);
++            out.write_all(&buf[..n]).unwrap();
++            at += n;
++        }
++    });
++    let (mut buf, mut want) = (vec![0; 70_001], vec![0; 70_001]);
++    let mut at = 0;
++    while at < LEN {
++        let n = stream.read(&mut buf[..(LEN - at).min(70_001)]).unwrap();
++        assert!(n > 0, "ended after {at} bytes");
++        pattern(at, &mut want[..n]);
++        assert!(buf[..n] == want[..n], "wrong bytes after {at}");
++        at += n;
++    }
++    writer.join().unwrap();
++    // The other side has it all too before either driver goes: the second
++    // hears that from the first, which hangs up once it knows the same.
++    stream.write_all(b"!").unwrap();
++    stream.read_exact(&mut buf[..1]).unwrap();
++    if let Some(mut c) = child {
++        drop(stream);
++        assert!(c.wait().unwrap().success(), "the other side failed");
++    } else {
++        assert_eq!(stream.read(&mut buf).unwrap(), 0);
++    }
++    native.stop();
++}

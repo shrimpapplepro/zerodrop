@@ -132,10 +132,7 @@ fn main() {
         .unwrap_or_else(|| home().join(".cache"))
         .join("zerodrop");
     let _ = std::fs::create_dir_all(&cache);
-    // Owly leaves the choice of crypto to the program. Apple's side doesn't
-    // speak the post-quantum exchange this deprecation is about.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto(slow_aes()).install_default();
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -145,6 +142,31 @@ fn main() {
     };
     runtime.block_on(serve(args, cache));
     runtime.shutdown_timeout(Duration::from_millis(200));
+}
+
+/// Whether this processor has no instructions for AES, like the CM0's: AES-GCM
+/// then takes a whole core for 27 MB/s, and ChaCha20-Poly1305 a sixth of that.
+fn slow_aes() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return !std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(not(target_arch = "aarch64"))]
+    false
+}
+
+/// Owly leaves the choice of crypto to the program. An Apple device has fast
+/// AES and picks it whenever it's offered, so with `slow_aes` TLS 1.3 offers
+/// ChaCha20 only, which they all speak. TLS 1.2 keeps everything, for older ones.
+fn crypto(slow_aes: bool) -> rustls::crypto::CryptoProvider {
+    // Apple's side doesn't speak the post-quantum exchange this deprecation is
+    // about.
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    if slow_aes {
+        provider.cipher_suites.retain(|s| {
+            s.tls13().is_none() || s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        });
+    }
+    provider
 }
 
 async fn serve(args: Args, scratch: PathBuf) {
@@ -498,6 +520,19 @@ mod tests {
     fn a_text_file_name_has_no_path_in_it() {
         assert_eq!(text_name("../../a:b"), PathBuf::from("Text from ..-..-a-b.txt"));
         assert_eq!(text_name("Zero"), PathBuf::from("Text from Zero.txt"));
+    }
+
+    #[test]
+    fn slow_aes_is_left_out_of_tls_1_3_only() {
+        let names = |slow| -> Vec<String> {
+            crypto(slow).cipher_suites.iter().map(|s| format!("{:?}", s.suite())).collect()
+        };
+        let (all, slow) = (names(false), names(true));
+        let new: Vec<&String> = slow.iter().filter(|n| n.starts_with("TLS13")).collect();
+        assert_eq!(new, ["TLS13_CHACHA20_POLY1305_SHA256"]);
+        let old = |names: &[String]| names.iter().filter(|n| !n.starts_with("TLS13")).count();
+        assert_eq!(old(&all), old(&slow));
+        assert!(all.len() > slow.len() && old(&slow) > 0);
     }
 
     #[test]
