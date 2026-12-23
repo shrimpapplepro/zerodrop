@@ -28,20 +28,17 @@ both work.
 
 ## Installing
 
-There is no ready-made ZeroDrop package yet. Build one from any computer with SSH
-access to an arm64 Debian 13 machine that has Rust and Docker (a Raspberry Pi 4 or
-5 will do):
+On the CardputerZero, with the package from the
+[latest release](https://github.com/shrimpapplepro/zerodrop/releases/latest):
 
 ```bash
-BUILD_HOST=user@builder tools/build-deb.sh              # dist/ZeroDrop_*.deb
-```
-
-Then, on the CardputerZero:
-
-```bash
+curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.2.0/ZeroDrop_0.2.0_m5stack1_arm64.deb
 sudo apt install ./ZeroDrop_0.2.0_m5stack1_arm64.deb
-systemctl --user restart APPLaunch.service
 ```
+
+If it doesn't show up in the launcher, restart that:
+`systemctl --user restart APPLaunch.service`. To build the package yourself, see
+Building.
 
 **The first time it is opened**, ZeroDrop asks to set AirDrop up. This needs the
 internet and your sudo password, once:
@@ -172,6 +169,9 @@ adapter is fine: the app says so and carries on once it is back.
 | `~/.config/zerodrop/` | settings, this device's TLS identity, `daemon.log` |
 
 ## Building
+
+The package is built on an arm64 Debian 13 machine with Rust and Docker (a
+Raspberry Pi 4 or 5 will do), reached over SSH from any computer.
 
 ```bash
 BUILD_HOST=user@builder tools/build-deb.sh           # dist/*.deb, on arm64 Debian 13
