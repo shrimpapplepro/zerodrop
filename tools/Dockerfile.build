@@ -1,0 +1,9 @@
+# Builds ZeroDrop's UI and package on arm64 Debian 13, the CardputerZero's own
+# system. tools/build-deb.sh uses it.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build git ca-certificates \
+        libpng-dev libjpeg-dev libfreetype-dev zlib1g-dev \
+        file dpkg-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
