@@ -8,8 +8,8 @@ Its crates owly-airdrop and owly-awdl are used with the changes in owly/patches,
 which are ZeroDrop's, under the same license; daemon/src/bluez.rs is copied from its
 owly-cli crate. The radio itself is run by Owly's service, owlyd, from the separate
 `owly` package, which is not part of this one. The arm64 build that ZeroDrop offers to
-download is made from the same commit with the same changes. Owly's authors have not
-reviewed them: report problems with that build to ZeroDrop.
+download is made from the same commit with patches 0001 to 0009. Owly's authors have not
+reviewed the changes: report problems with that build to ZeroDrop.
 
 The user interface began as ZeroSend, itself based on M5Stack's CardputerZero
 Template, Copyright 2026 M5Stack Technology CO LTD, MIT license.

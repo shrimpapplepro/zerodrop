@@ -4,7 +4,7 @@
 #
 #   BUILD_HOST=user@host tools/build-owly.sh     # result: dist/owly_*.deb
 #
-# A new package needs a new RELEASE in packaging/package.sh (the last patch),
+# A new package needs a new RELEASE in packaging/package.sh (patch 0009),
 # and its version and SHA-256 in kSetupScript, src/net/radio_setup.cpp.
 set -euo pipefail
 : "${BUILD_HOST:?set BUILD_HOST=user@host}"

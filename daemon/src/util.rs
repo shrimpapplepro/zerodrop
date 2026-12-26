@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::time::Instant;
 
+use unicode_normalization::UnicodeNormalization;
+
 /// Makes a peer's text safe to show: control characters and the invisible
 /// marks that reorder text are dropped, and the length is bounded.
 pub fn clean(text: &str, max_chars: usize) -> String {
@@ -15,6 +17,12 @@ pub fn clean(text: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// A file's name, to show. A Mac sends accents as characters of their own,
+/// which the screen would draw beside their letters, so they are joined.
+pub fn clean_name(name: &str, max_chars: usize) -> String {
+    clean(&name.nfc().collect::<String>(), max_chars)
 }
 
 pub fn or_unknown(name: String) -> String {
@@ -128,6 +136,7 @@ mod tests {
         assert_eq!(clean("a\u{202e}b\nc\u{1b}[31m", 99), "abc[31m");
         assert_eq!(clean("Đà Lạt 📷", 6), "Đà Lạt");
         assert_eq!(or_unknown(clean("\n", 9)), "Unknown device");
+        assert_eq!(clean_name("te\u{323}\u{302}p\u{202e}.txt", 99), "t\u{1ec7}p.txt");
     }
 
     #[test]

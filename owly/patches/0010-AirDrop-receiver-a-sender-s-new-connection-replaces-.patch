@@ -1,0 +1,132 @@
+From e8380a6d53eb41d2bb1e1590f08a52ca5d8a873f Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 07:36:36 +0800
+Subject: [PATCH 10/11] AirDrop receiver: a sender's new connection replaces
+ its own oldest idle one
+
+---
+ crates/owly-airdrop/src/driver/receiver.rs | 54 ++++++++++++++--------
+ crates/owly-airdrop/tests/loopback.rs      | 22 +++++++++
+ 2 files changed, 58 insertions(+), 18 deletions(-)
+
+diff --git a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+index cfec681..f9583f8 100644
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -114,7 +114,9 @@ pub struct Receiver {
+ /// The connections being served. When every slot is taken, a new connection
+ /// takes the place of the one that has gone longest without finishing a
+ /// request, unless that one has an `/Ask` open, so connections that trickle
+-/// or say nothing can't lock real senders out (SEC-10).
++/// or say nothing can't lock real senders out (SEC-10). An address that has
++/// all it gets replaces one of its own that way: a Mac leaves a connection
++/// open after every AirDrop, and its fifth in a minute was refused.
+ #[derive(Default)]
+ struct Slots {
+     next: u64,
+@@ -135,19 +137,9 @@ impl Slots {
+     /// taken, or `None` if there's no room.
+     fn admit(&mut self, peer: Ipv6Addr, max: usize) -> Option<u64> {
+         if self.held.values().filter(|s| s.peer == peer).count() >= MAX_PER_PEER {
+-            return None;
+-        }
+-        if self.held.len() >= max {
+-            let (&key, _) = self
+-                .held
+-                .iter()
+-                .filter(|(_, s)| !s.busy)
+-                .min_by_key(|(_, s)| s.progress)?;
+-            let slot = self.held.remove(&key).unwrap();
+-            tracing::debug!(peer = %slot.peer, "closing a quiet connection to make room");
+-            if let Some(abort) = slot.abort {
+-                abort.abort();
+-            }
++            self.make_room(|s| s.peer == peer)?;
++        } else if self.held.len() >= max {
++            self.make_room(|_| true)?;
+         }
+         let key = self.next;
+         self.next += 1;
+@@ -162,6 +154,22 @@ impl Slots {
+         );
+         Some(key)
+     }
++
++    /// Ends the quietest connection `among` those it says; `None` if each of
++    /// them has an `/Ask` open.
++    fn make_room(&mut self, among: impl Fn(&Slot) -> bool) -> Option<()> {
++        let (&key, _) = self
++            .held
++            .iter()
++            .filter(|(_, s)| !s.busy && among(s))
++            .min_by_key(|(key, s)| (s.progress, **key))?;
++        let slot = self.held.remove(&key)?;
++        tracing::debug!(peer = %slot.peer, "closing a quiet connection to make room");
++        if let Some(abort) = slot.abort {
++            abort.abort();
++        }
++        Some(())
++    }
+ }
+ 
+ /// A connection's slot, given back when its task ends or is aborted.
+@@ -541,12 +549,22 @@ mod tests {
+ 
+     // spec: SEC-10
+     #[test]
+-    fn one_address_gets_a_few_connections() {
++    fn one_address_gets_a_few_connections_then_replaces_its_own() {
+         let mut slots = Slots::default();
+-        for _ in 0..MAX_PER_PEER {
+-            assert!(slots.admit(addr(1), 16).is_some());
++        let other = slots.admit(addr(2), 16).unwrap();
++        let theirs: Vec<u64> = (0..MAX_PER_PEER)
++            .map(|_| slots.admit(addr(1), 16).unwrap())
++            .collect();
++        // The first is uploading.
++        slots.held.get_mut(&theirs[0]).unwrap().busy = true;
++        let new = slots.admit(addr(1), 16).unwrap();
++        let mut left: Vec<u64> = slots.held.keys().copied().collect();
++        left.sort();
++        assert_eq!(left, [other, theirs[0], theirs[2], theirs[3], new]);
++        for slot in slots.held.values_mut().filter(|s| s.peer == addr(1)) {
++            slot.busy = true;
+         }
+-        assert_eq!(slots.admit(addr(1), 16), None);
++        assert_eq!(slots.admit(addr(1), 16), None, "each has an `/Ask` open");
+         assert!(slots.admit(addr(2), 16).is_some());
+     }
+ }
+diff --git a/crates/owly-airdrop/tests/loopback.rs b/crates/owly-airdrop/tests/loopback.rs
+index 10aa7f3..8f08d9f 100644
+--- a/crates/owly-airdrop/tests/loopback.rs
++++ b/crates/owly-airdrop/tests/loopback.rs
+@@ -775,3 +775,25 @@ veth_test! {
+         assert!(sender().discover(target).await.unwrap().is_some());
+     }
+ }
++
++// spec: SEC-10. A Mac leaves the connection of its `/Discover` open, one for
++// each AirDrop. The fifth AirDrop within a minute used to be refused.
++veth_test! {
++    async fn a_sender_that_leaves_connections_open_can_send_again(veth: Veth) {
++        let mut r = receiver(&veth, config()).await;
++        let mut open = Vec::new();
++        for n in 0..7 {
++            let mut c = connect(&veth).await;
++            let found = c.request(&post("/Discover", &[], &empty_dict())).await.unwrap();
++            assert_eq!(found.status, 200, "number {n}");
++            open.push(c);
++            let (id, name) = (format!("transfer-{n}"), format!("{n}.txt"));
++            let mut c = connect(&veth).await;
++            ask_accepted(&mut c, &mut r, &ask_for(&name, &id)).await;
++            let body = archive(&[(entry(&name, 0o100_644, 1), b"x")]);
++            let done = c.request(&upload(&id, "application/x-cpio", &body)).await.unwrap();
++            assert_eq!(done.status, 200, "number {n}");
++        }
++        assert_eq!(r.files().len(), 7);
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+

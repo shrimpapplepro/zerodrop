@@ -1,0 +1,166 @@
+From 177bba214f19533d3bb635f6835232f23e8791a4 Mon Sep 17 00:00:00 2001
+From: shrimpapplepro <96687059+shrimpapplepro@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:35:21 +0800
+Subject: [PATCH 11/11] AirDrop receiver: compose accents before comparing
+ names
+
+A Mac sends decomposed names in the /Ask, but names as they are on disk in the archive, so any file with an accented letter in its name was refused, and the whole transfer with it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ Cargo.lock                                    | 16 +++++++
+ crates/owly-airdrop/Cargo.toml                |  1 +
+ .../owly-airdrop/src/proto/archive/extract.rs | 43 ++++++++++++++++++-
+ docs/SPEC.md                                  |  2 +-
+ 4 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1f44417..db45fce 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -744,6 +744,7 @@ dependencies = [
+  "tokio",
+  "tokio-rustls",
+  "tracing",
++ "unicode-normalization",
+ ]
+ 
+ [[package]]
+@@ -1259,6 +1260,12 @@ version = "0.1.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+ 
++[[package]]
++name = "tinyvec"
++version = "1.13.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
++
+ [[package]]
+ name = "tokio"
+ version = "1.53.3"
+@@ -1441,6 +1448,15 @@ version = "1.0.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+ 
++[[package]]
++name = "unicode-normalization"
++version = "0.1.26"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
++dependencies = [
++ "tinyvec",
++]
++
+ [[package]]
+ name = "untrusted"
+ version = "0.9.0"
+diff --git a/crates/owly-airdrop/Cargo.toml b/crates/owly-airdrop/Cargo.toml
+index 17fee96..d3693a9 100644
+--- a/crates/owly-airdrop/Cargo.toml
++++ b/crates/owly-airdrop/Cargo.toml
+@@ -30,6 +30,7 @@ mdns = ["tokio", "dep:socket2"]
+ 
+ [dependencies]
+ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
++unicode-normalization = { version = "0.1", default-features = false }
+ 
+ getrandom = { version = "0.3", optional = true }
+ # Pure Rust, so the driver builds for any target. The application chooses
+diff --git a/crates/owly-airdrop/src/proto/archive/extract.rs b/crates/owly-airdrop/src/proto/archive/extract.rs
+index 7069b4a..594da64 100644
+--- a/crates/owly-airdrop/src/proto/archive/extract.rs
++++ b/crates/owly-airdrop/src/proto/archive/extract.rs
+@@ -5,12 +5,18 @@
+ use std::collections::HashSet;
+ use std::fmt;
+ 
++use unicode_normalization::UnicodeNormalization;
++
+ use super::cpio::Entry;
+ 
+ /// A validated relative path: one or more components, none empty, `.` or
+ /// `..`, and none containing a separator, NUL, control character or bidi
+ /// override. Built for Windows, components must also be names Windows
+ /// creates as given (see `is_windows_name`).
++///
++/// Accented letters are composed (Unicode's NFC), whichever way they came: a
++/// Mac takes them apart in the `/Ask` but not in the archive, and other
++/// systems take the two for different names.
+ #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+ pub struct RelPath(Vec<String>);
+ 
+@@ -26,6 +32,7 @@ impl RelPath {
+         if rest.is_empty() || name.len() > MAX_PATH {
+             return Err(PathError(name.into()));
+         }
++        let rest: String = rest.nfc().collect();
+         let components: Vec<String> = rest.split('/').map(String::from).collect();
+         if components.iter().all(|c| is_component(c)) {
+             Ok(RelPath(components))
+@@ -36,8 +43,12 @@ impl RelPath {
+ 
+     /// A single component, such as a `FileName`.
+     pub fn file_name(name: &str) -> Result<Self, PathError> {
+-        if is_component(name) && name.len() <= MAX_PATH {
+-            Ok(RelPath(vec![name.into()]))
++        if name.len() > MAX_PATH {
++            return Err(PathError(name.into()));
++        }
++        let composed: String = name.nfc().collect();
++        if is_component(&composed) {
++            Ok(RelPath(vec![composed]))
+         } else {
+             Err(PathError(name.into()))
+         }
+@@ -408,6 +419,34 @@ mod tests {
+         assert!(matches!(r.check(&hard), Err(Error::Unsupported(_))));
+     }
+ 
++    // spec: UP-7. A Mac's `/Ask` has "e", a dot below and a circumflex where its
++    // archive has one letter, or the other way round.
++    #[test]
++    fn composes_accents() {
++        let (one, three) = ("t\u{1ec7}p.txt", "te\u{323}\u{302}p.txt");
++        for (asked, sent) in [(three, one), (one, three)] {
++            let mut r = rules(&[(asked, false), ("Folder", true)]);
++            assert_eq!(
++                r.check(&entry(&format!("./{sent}"), MODE_FILE | 0o644, 5)),
++                Ok(Item::File(RelPath(vec![one.into()])))
++            );
++            assert_eq!(
++                r.check(&entry(&format!("./._{sent}"), MODE_FILE | 0o644, 5)),
++                Ok(Item::Skip)
++            );
++            let folder = |name: &str| format!("Folder/{name}");
++            assert_eq!(
++                r.check(&entry(&folder(sent), MODE_FILE | 0o644, 5)),
++                Ok(Item::File(RelPath(vec!["Folder".into(), one.into()])))
++            );
++            assert!(matches!(
++                r.check(&entry(&folder(asked), MODE_FILE | 0o644, 5)),
++                Err(Error::Duplicate(_))
++            ));
++        }
++        assert_eq!(RelPath::file_name(three).unwrap().last(), one);
++    }
++
+     // spec: UP-7, UP-7a
+     #[test]
+     fn allows_only_what_the_ask_listed() {
+diff --git a/docs/SPEC.md b/docs/SPEC.md
+index a5aa8cd..55667a5 100644
+--- a/docs/SPEC.md
++++ b/docs/SPEC.md
+@@ -588,7 +588,7 @@ For the wrapped regular-file form in ASK-5, the archive MAY include a `./<folder
+ 
+ **UP-6** (receiver) A receiver MUST reject an upload that doesn't follow an accepted `/Ask` on the same connection.
+ 
+-**UP-7** (receiver) A receiver MUST reject archive entries that aren't listed in the accepted `/Ask`, except for the wrapper directory entries in UP-2a and the metadata in UP-7a.
++**UP-7** (receiver) A receiver MUST reject archive entries that aren't listed in the accepted `/Ask`, except for the wrapper directory entries in UP-2a and the metadata in UP-7a. It MUST compare names in one Unicode normalization form: macOS 27 sends decomposed names (NFD) in the `/Ask` and names as they are on disk in the archive.
+ 
+ **UP-7a** (receiver) A sender can add AppleDouble members, named `._<name>`, that hold a file's metadata and aren't listed in the `/Ask`. A receiver SHOULD accept a `._<name>` member next to a listed item, or inside a listed directory, rather than reject the archive under UP-7, and MAY discard it.
+ 
+-- 
+2.50.1 (Apple Git-155)
+

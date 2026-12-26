@@ -33,7 +33,7 @@ use ipc::{Command, emit, log};
 use nearby::{Activity, Nearby};
 use radio::Link;
 use receive::{Progress, Receiving};
-use util::{Speed, as_link, clean, human_bytes, or_unknown, plural};
+use util::{Speed, as_link, clean, clean_name, human_bytes, or_unknown, plural};
 
 /// An accepted sender that brings nothing for this long has left. The
 /// protocol closes the connection after 60 s, without telling us.
@@ -379,7 +379,7 @@ impl App {
         }
         let (files, link): (Vec<_>, _) = match &request.ask.offer {
             Offer::Files(files) => (
-                files.iter().map(|f| json!({"name": clean(&f.name, 120), "size": f.size.unwrap_or(0)})).collect(),
+                files.iter().map(|f| json!({"name": clean_name(&f.name, 120), "size": f.size.unwrap_or(0)})).collect(),
                 false,
             ),
             Offer::Urls(urls) => (urls.iter().map(|u| json!({"name": clean(u, 300), "size": 0})).collect(), true),

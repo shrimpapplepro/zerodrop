@@ -1,6 +1,6 @@
 {
   "package_name": "zerodrop",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "app_name": "ZeroDrop",
   "bin_name": "zerodrop",
   "description": "ZeroDrop - AirDrop for the CardputerZero, with a USB Wi-Fi adapter"

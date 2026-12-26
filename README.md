@@ -28,7 +28,7 @@ package.
 
 ## Status
 
-0.5.0, early. On a CardputerZero, sending and receiving work with a real iPhone
+0.5.1, early. On a CardputerZero, sending and receiving work with a real iPhone
 and with a Mac on macOS 27. iPads use the same AirDrop, but haven't been tried
 yet.
 
@@ -53,8 +53,8 @@ On the CardputerZero, with the package from the
 [latest release](https://github.com/shrimpapplepro/zerodrop/releases/latest):
 
 ```bash
-curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.5.0/ZeroDrop_0.5.0_m5stack1_arm64.deb
-sudo apt install ./ZeroDrop_0.5.0_m5stack1_arm64.deb
+curl -fLO https://github.com/shrimpapplepro/zerodrop/releases/download/v0.5.1/ZeroDrop_0.5.1_m5stack1_arm64.deb
+sudo apt install ./ZeroDrop_0.5.1_m5stack1_arm64.deb
 ```
 
 If it doesn't show up in the launcher, restart that:
@@ -150,6 +150,12 @@ not to Owly. The changes:
   `wpa_supplicant` instead of giving it time, and don't wait for a country
   setting that Linux won't apply.
 - Send a file while packing it, instead of packing a whole copy first.
+- Receive a fifth AirDrop from the same Mac within a minute. Macs leave a
+  connection open after each one, and the next was refused.
+- Receive files from a Mac with accented letters in their names.
+
+The last two only change the receiving side, which is part of ZeroDrop itself.
+The package that setup downloads was built before them and doesn't need them.
 
 In `/etc/owly/radio.toml`, `wide_tx_rate = "off"` turns the 80 MHz channel off,
 and `tx_amsdu = false` the packing. To build the package yourself (Rust 1.88 or
